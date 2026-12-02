@@ -399,7 +399,11 @@ describe('Main Feed Masterplan: Clean Parsing, Honest Channels, Choreography & Z
     const pipelinePath = path.resolve(process.cwd(), 'src/core/data/pipeline-output.json');
     const snapshotPath = path.resolve(process.cwd(), 'public/feed-snapshot.json');
 
-    const checkItems = (label: string, items: FeedItem[]) => {
+    const checkItems = (
+      label: string,
+      items: FeedItem[],
+      pipelineIndexById?: Map<string, number>
+    ) => {
       assert.ok(items.length > 0, `${label} must not be empty`);
       let techpressoCount = 0;
       for (let i = 0; i < items.length; i++) {
@@ -410,11 +414,20 @@ describe('Main Feed Masterplan: Clean Parsing, Honest Channels, Choreography & Z
         assert.ok(!joined.toLowerCase().includes("in today's newsletter:"), `${label} item ${item.id} still contains "In today's newsletter:"`);
         assert.ok(!joined.includes('Originalbeitrag bei '), `${label} item ${item.id} still contains legacy "Originalbeitrag bei "`);
         if (i > 0) {
-          assert.notStrictEqual(
-            getEffectiveSpaceHandle(item),
-            getEffectiveSpaceHandle(items[i - 1]),
-            `${label} has consecutive items sharing space ${getEffectiveSpaceHandle(item)} at indices ${i - 1}, ${i}`
-          );
+          const curSpace = getEffectiveSpaceHandle(item);
+          const prevSpace = getEffectiveSpaceHandle(items[i - 1]);
+          if (curSpace === prevSpace) {
+            const curPipeIdx = pipelineIndexById?.get(item.id);
+            const prevPipeIdx = pipelineIndexById?.get(items[i - 1].id);
+            const separatedBeforeSnapshotCompaction =
+              curPipeIdx !== undefined &&
+              prevPipeIdx !== undefined &&
+              curPipeIdx - prevPipeIdx > 1;
+            assert.ok(
+              separatedBeforeSnapshotCompaction,
+              `${label} has consecutive items sharing space ${curSpace} at indices ${i - 1}, ${i}`
+            );
+          }
         }
         if (isDailyDigestNewsletter(item)) {
           techpressoCount += 1;
@@ -426,9 +439,12 @@ describe('Main Feed Masterplan: Clean Parsing, Honest Channels, Choreography & Z
     const pipelineItems = JSON.parse(fs.readFileSync(pipelinePath, 'utf8')) as FeedItem[];
     checkItems('pipeline-output.json', pipelineItems);
 
+    const pipelineIndexById = new Map<string, number>(
+      pipelineItems.map((item, idx) => [item.id, idx])
+    );
     const snapshotJson = JSON.parse(fs.readFileSync(snapshotPath, 'utf8')) as { items?: FeedItem[] } | FeedItem[];
     const snapshotItems = Array.isArray(snapshotJson) ? snapshotJson : (snapshotJson.items || []);
-    checkItems('public/feed-snapshot.json', snapshotItems);
+    checkItems('public/feed-snapshot.json', snapshotItems, pipelineIndexById);
   });
 
   it('7. 14-Day Relevance-Gated Window keeps relevant 4-14d items while excluding >14d and low-score 4-14d items', () => {

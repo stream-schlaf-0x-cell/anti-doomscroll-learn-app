@@ -61,19 +61,36 @@ describe('ContinuousLiveNewsService & Instant Research Invariants', () => {
   });
 
   it('searches live items accurately by search query', async () => {
-    const searchResults = await ContinuousLiveNewsService.getLiveStream({ query: 'Klima' });
-    assert.ok(searchResults.length > 0, 'Expected results for query "Klima"');
+    const baseline = await ContinuousLiveNewsService.getLiveStream({ limit: 40 });
+    assert.ok(baseline.length > 0, 'Expected non-empty baseline stream before search');
+
+    // Prefer "Klima" when present in today's live stream; otherwise derive a real >=5-letter word from baseline[0].title
+    const hasKlima = baseline.some(item =>
+      `${item.title} ${item.subtitle || ''} ${item.feedText || ''}`.toLowerCase().includes('klima')
+    );
+    const derivedWord =
+      baseline
+        .flatMap(item => item.title.split(/[^A-Za-zÄÖÜäöüß]+/))
+        .find(token => token.length >= 5) || 'News';
+    const queryTerm = hasKlima ? 'Klima' : derivedWord;
+    const lowerQuery = queryTerm.toLowerCase();
+
+    const searchResults = await ContinuousLiveNewsService.getLiveStream({ query: queryTerm });
+    assert.ok(searchResults.length > 0, `Expected results for query "${queryTerm}"`);
     for (const item of searchResults) {
       const match =
-        item.title.toLowerCase().includes('klima') ||
-        (item.subtitle && item.subtitle.toLowerCase().includes('klima')) ||
-        (item.feedText && item.feedText.toLowerCase().includes('klima')) ||
-        (item.articleBody && item.articleBody.toLowerCase().includes('klima')) ||
-        (item.sourceBroadcasterName && item.sourceBroadcasterName.toLowerCase().includes('klima')) ||
-        Boolean(item.sourceReferences?.[0]?.publisher && item.sourceReferences[0].publisher.toLowerCase().includes('klima')) ||
-        item.topics.some(t => t.toLowerCase().includes('klima'));
-      assert.strictEqual(match, true, 'Result must match query keyword');
+        item.title.toLowerCase().includes(lowerQuery) ||
+        (item.subtitle && item.subtitle.toLowerCase().includes(lowerQuery)) ||
+        (item.feedText && item.feedText.toLowerCase().includes(lowerQuery)) ||
+        (item.articleBody && item.articleBody.toLowerCase().includes(lowerQuery)) ||
+        (item.sourceBroadcasterName && item.sourceBroadcasterName.toLowerCase().includes(lowerQuery)) ||
+        Boolean(item.sourceReferences?.[0]?.publisher && item.sourceReferences[0].publisher.toLowerCase().includes(lowerQuery)) ||
+        item.topics.some(t => t.toLowerCase().includes(lowerQuery));
+      assert.strictEqual(match, true, `Result must match query keyword "${queryTerm}"`);
     }
+
+    const emptyResults = await ContinuousLiveNewsService.getLiveStream({ query: 'zxqv_nonexistent_token_99999' });
+    assert.strictEqual(emptyResults.length, 0, 'Non-matching query must return 0 results');
   });
 
   it('provides timeless Evergreen Classics with high epistemic value', () => {

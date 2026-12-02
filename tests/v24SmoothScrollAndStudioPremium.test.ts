@@ -261,18 +261,25 @@ test('Atmen v24 — Smooth Scroll, AI Studio Premium-Pipeline, Sharp Horizons, U
           'FeedCard.tsx must lock standard editorial cards to fixed 16:10 frames'
         );
 
-        // Verify handleLoadedImageDimensions exits early for standard editorial cards before setNaturalDims
+        // Verify zero-reflow v25 contract: setNaturalDims / setNaturalAspectRatio are completely removed across ALL card types
         const dimHandlerMatch = feedCardSrc.match(
           /const handleLoadedImageDimensions = [\s\S]*?\n\s*};/
         );
         assert.ok(dimHandlerMatch, 'handleLoadedImageDimensions handler must exist in FeedCard.tsx');
         const handlerBody = dimHandlerMatch[0];
-        const earlyReturnIdx = handlerBody.indexOf('if (!isMemeCard && !isArtCard)');
-        const returnIdx = handlerBody.indexOf('return;', earlyReturnIdx);
-        const setNaturalDimsIdx = handlerBody.indexOf('setNaturalDims(');
+        assert.equal(
+          feedCardSrc.includes('setNaturalDims('),
+          false,
+          'FeedCard.tsx must NOT call setNaturalDims for any card type (0px mid-scroll reflow across standard, art, comic, YouTube)'
+        );
+        assert.equal(
+          feedCardSrc.includes('setNaturalAspectRatio('),
+          false,
+          'FeedCard.tsx must NOT call setNaturalAspectRatio for any card type (0px mid-scroll reflow)'
+        );
         assert.ok(
-          earlyReturnIdx !== -1 && returnIdx !== -1 && setNaturalDimsIdx > returnIdx,
-          'Standard editorial cards must return early before setNaturalDims to prevent mid-scroll layout reflows'
+          handlerBody.includes('if (!isMemeCard && !isArtCard)') && handlerBody.includes('return;'),
+          'handleLoadedImageDimensions must handle standard editorial fit check cleanly without dimension state mutations'
         );
 
         // areFeedCardPropsEqual intentionally ignores isEagerImage flips on mounted cards

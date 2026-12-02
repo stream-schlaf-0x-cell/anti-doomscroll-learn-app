@@ -59,7 +59,6 @@ import {
   evaluateArrivalsBannerVisibility
 } from '../../core/feed/feedPresentation';
 import {
-  HORIZON_BAR_TOP_LOCK_Y,
   PULL_REFRESH_DEADZONE,
   PULL_REFRESH_HOLD_MS,
   PULL_REFRESH_THRESHOLD,
@@ -353,6 +352,7 @@ export const FeedScreen: React.FC = () => {
   const scrollYRef = React.useRef<number>(0);
   const scrollOffsetYRef = React.useRef<number>(0);
   const flatListRef = React.useRef<FlatList<FeedFlatListRow>>(null);
+  const webScrollViewRef = React.useRef<ScrollView>(null);
   const feedColumnRef = React.useRef<View>(null);
 
   // Sticky auto-hide / scroll-up-reveal Horizon Switcher & Pull-to-Refresh state
@@ -409,7 +409,11 @@ export const FeedScreen: React.FC = () => {
     wasAtTopRef.current = true;
     reachedTopAtRef.current = Date.now();
     setHorizonBarVisibility(true);
-    flatListRef.current?.scrollToOffset({ offset: 0, animated });
+    if (Platform.OS === 'web') {
+      webScrollViewRef.current?.scrollTo({ y: 0, animated });
+    } else {
+      flatListRef.current?.scrollToOffset({ offset: 0, animated });
+    }
   }, [setHorizonBarVisibility]);
   const [pinnedIds, setPinnedIds] = useState<string[]>(() => defaultFeedOperationManager.getPinnedItemIds());
 
@@ -482,7 +486,7 @@ export const FeedScreen: React.FC = () => {
       setPinnedIds(defaultFeedOperationManager.getPinnedItemIds());
       setPendingStreamArrivals([]);
       setPendingNewItemIds([]);
-      setVisibleInfiniteCount(12);
+      setVisibleInfiniteCount(16);
       setSortMode(mode);
       setActiveCardIndex(0);
     });
@@ -536,7 +540,7 @@ export const FeedScreen: React.FC = () => {
   const [lastOperationResult, setLastOperationResult] = useState<FeedOperationResult | null>(null);
 
   const presentationScope = `${activeFeedOption}:${selectedFilter}:${searchQuery}:${sortMode}`;
-  const [visibleInfiniteCount, setVisibleInfiniteCount] = useState<number>(12);
+  const [visibleInfiniteCount, setVisibleInfiniteCount] = useState<number>(16);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [simToast, setSimToast] = useState<string | null>(null);
   const simToastTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1199,7 +1203,7 @@ export const FeedScreen: React.FC = () => {
     scrollToFeedTop(true);
     React.startTransition(() => {
       setActiveHivemindTrackId(null);
-      setVisibleInfiniteCount(15);
+      setVisibleInfiniteCount(16);
       setPendingStreamArrivals([]);
       if (filter !== 'all' && (activeFeedOption === 'live_news' || activeFeedOption === 'classics')) {
         setActiveFeedOption('infinite');
@@ -2114,8 +2118,8 @@ export const FeedScreen: React.FC = () => {
       }
     }
 
-    // Web omits per-card onLayout for zero-jank scrolling; estimate visible cards from scrollY & viewport height
-    if (!hasAnyMeasuredLayout && Platform.OS === 'web' && currentFeedItems.length > 0) {
+    // Both Web and Native omit per-card onLayout for zero-jank scrolling; estimate visible cards from scrollY & viewport height
+    if (!hasAnyMeasuredLayout && currentFeedItems.length > 0) {
       const EST_CARD_HEIGHT = 380;
       const startIdx = Math.max(0, Math.floor(vTop / EST_CARD_HEIGHT));
       const endIdx = Math.min(currentFeedItems.length - 1, Math.ceil(vBottom / EST_CARD_HEIGHT));
@@ -2153,11 +2157,6 @@ export const FeedScreen: React.FC = () => {
     };
     chronikFlushTimerRef.current = setTimeout(runThrottledFlush, 400);
   }, []);
-
-  const handleCardLayout = useCallback((itemId: string, y: number, height: number) => {
-    cardLayoutsRef.current[itemId] = { y, height };
-    scheduleChronikFlush();
-  }, [scheduleChronikFlush]);
 
   React.useEffect(() => {
     if (!isHydrated || activeFeedOption === 'history' || currentFeedItems.length === 0) return;
@@ -2202,11 +2201,101 @@ export const FeedScreen: React.FC = () => {
     }
   }, [isHydrated, selectedFilter, matchesSelectedSpace, recomputeFeed]);
 
+  // Track last scroll timestamp and latest recomputeFeed ref so idle background hydration never interrupts active scrolling
+  const lastScrollEventAtRef = React.useRef<number>(0);
+  const recomputeFeedRef = React.useRef(recomputeFeed);
+  recomputeFeedRef.current = recomputeFeed;
+
+  // Quiet one-time post-hydration idle reservoir hydration (decoupled from handleScroll to eliminate mid-scroll recompute hitches)
+  React.useEffect(() => {
+    if (!isHydrated || reservoirHydratedInFeedRef.current || !feedRepository.hydrateFromReservoir) {
+      return;
+    }
+
+    let cancelled = false;
+    let initialTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleRecomputeTimer: ReturnType<typeof setTimeout> | null = null;
+    let idleCallbackId: number | null = null;
+
+    const scheduleIdleRecompute = () => {
+      if (cancelled) return;
+      const msSinceScroll = Date.now() - lastScrollEventAtRef.current;
+      const isActivelyScrolling = lastScrollEventAtRef.current > 0 && msSinceScroll < 1000;
+      if (isActivelyScrolling) {
+        idleRecomputeTimer = setTimeout(scheduleIdleRecompute, 1000);
+        return;
+      }
+      const commitRecompute = () => {
+        if (cancelled) return;
+        React.startTransition(() => {
+          void recomputeFeedRef.current();
+        });
+      };
+      if (
+        Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        typeof (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback === 'function'
+      ) {
+        idleCallbackId = (
+          window as unknown as { requestIdleCallback: (cb: () => void, opts?: { timeout?: number }) => number }
+        ).requestIdleCallback(commitRecompute, { timeout: 1500 });
+      } else {
+        commitRecompute();
+      }
+    };
+
+    const runIdleHydration = () => {
+      if (cancelled || reservoirHydratedInFeedRef.current || !feedRepository.hydrateFromReservoir) return;
+      reservoirHydratedInFeedRef.current = true;
+      void feedRepository
+        .hydrateFromReservoir()
+        .then((res) => {
+          if (!cancelled && res?.success && res.insertedCount > 0) {
+            scheduleIdleRecompute();
+          }
+        })
+        .catch(() => {
+          // Non-blocking background reservoir hydration
+        });
+    };
+
+    initialTimer = setTimeout(() => {
+      initialTimer = null;
+      if (cancelled) return;
+      if (
+        Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        typeof (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number }).requestIdleCallback === 'function'
+      ) {
+        idleCallbackId = (
+          window as unknown as { requestIdleCallback: (cb: () => void, opts?: { timeout?: number }) => number }
+        ).requestIdleCallback(runIdleHydration, { timeout: 2000 });
+      } else {
+        runIdleHydration();
+      }
+    }, 1800);
+
+    return () => {
+      cancelled = true;
+      if (initialTimer) clearTimeout(initialTimer);
+      if (idleRecomputeTimer) clearTimeout(idleRecomputeTimer);
+      if (
+        idleCallbackId !== null &&
+        Platform.OS === 'web' &&
+        typeof window !== 'undefined' &&
+        typeof (window as unknown as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback === 'function'
+      ) {
+        (window as unknown as { cancelIdleCallback: (id: number) => void }).cancelIdleCallback(idleCallbackId);
+      }
+    };
+  }, [isHydrated]);
+
   // Seamless infinite mind-scroll listener (triggers next items & background auto-replenishment well ahead of bottom)
   const handleScroll = useCallback((event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { layoutMeasurement, contentOffset, contentSize } = event.nativeEvent;
     scrollOffsetYRef.current = contentOffset.y;
     scrollYRef.current = contentOffset.y;
+    lastScrollEventAtRef.current = Date.now();
     if (layoutMeasurement.height > 0) {
       viewportHeightRef.current = layoutMeasurement.height;
     }
@@ -2219,24 +2308,16 @@ export const FeedScreen: React.FC = () => {
       wasAtTopRef.current = false;
     }
 
+    // Keep Horizon Bar calmly visible during scroll (zero mid-scroll React re-render on trackpad/flick jitter)
     const horizonDecision = evaluateHorizonBarVisibility({
       currentY: contentOffset.y,
       lastY: lastClampedScrollYRef.current,
       contentHeight: contentSize.height,
       viewportHeight: layoutMeasurement.height,
-      currentlyVisible: horizonBarVisibleRef.current,
-      hasFocusWithin: horizonBarFocusedRef.current
+      currentlyVisible: true,
+      hasFocusWithin: true
     });
-    if (horizonDecision.visible !== horizonBarVisibleRef.current) {
-      setHorizonBarVisibility(horizonDecision.visible);
-      lastClampedScrollYRef.current = horizonDecision.clampedY;
-    } else if (
-      horizonDecision.clampedY <= HORIZON_BAR_TOP_LOCK_Y ||
-      (horizonDecision.visible && horizonDecision.clampedY < lastClampedScrollYRef.current) ||
-      (!horizonDecision.visible && horizonDecision.clampedY > lastClampedScrollYRef.current)
-    ) {
-      lastClampedScrollYRef.current = horizonDecision.clampedY;
-    }
+    lastClampedScrollYRef.current = horizonDecision.clampedY;
 
     const isDown = contentOffset.y > 80;
     if (isScrolledDownRef.current !== isDown) {
@@ -2269,21 +2350,6 @@ export const FeedScreen: React.FC = () => {
       preloadUpcomingImagesAtScroll(contentOffset.y);
     }
 
-    // Gentle one-time scroll trigger to hydrate the deep endless reservoir in the background
-    if (contentOffset.y > 900 && !reservoirHydratedInFeedRef.current) {
-      reservoirHydratedInFeedRef.current = true;
-      void feedRepository
-        .hydrateFromReservoir?.()
-        .then((res) => {
-          if (res?.success && res.insertedCount > 0) {
-            void recomputeFeed();
-          }
-        })
-        .catch(() => {
-          // Non-blocking background reservoir hydration
-        });
-    }
-
     const scrollBottom = layoutMeasurement.height + contentOffset.y;
     const reachedThreshold = contentSize.height > 0 && (
       scrollBottom >= contentSize.height * 0.65 ||
@@ -2299,7 +2365,7 @@ export const FeedScreen: React.FC = () => {
             void curateNextStreamBatch('scroll');
             return prev;
           }
-          const next = Math.min(prev + 6, Math.max(prev + 6, totalInfiniteAvailable));
+          const next = Math.min(prev + 10, totalInfiniteAvailable);
           if (next >= totalInfiniteAvailable - 15) {
             void curateNextStreamBatch('scroll');
           }
@@ -2307,9 +2373,9 @@ export const FeedScreen: React.FC = () => {
         });
       }
     }
-  }, [setHorizonBarVisibility, scheduleChronikFlush, preloadUpcomingImagesAtScroll, totalInfiniteAvailable, curateNextStreamBatch, recomputeFeed]);
+  }, [scheduleChronikFlush, preloadUpcomingImagesAtScroll, totalInfiniteAvailable, curateNextStreamBatch]);
 
-  // Interactive Pull-to-Refresh for Web (Touch Pull on iOS/iPadOS PWA + Desktop Trackpad Overscroll)
+  // Interactive Pull-to-Refresh for Web (Touch Pull on iOS/iPadOS PWA only; wheel disabled to prevent macOS trackpad inertia jumps)
   React.useEffect(() => {
     if (Platform.OS !== 'web' || !isHydrated || typeof window === 'undefined') return;
     const node = feedColumnRef.current as unknown as HTMLElement | null;
@@ -2319,8 +2385,6 @@ export const FeedScreen: React.FC = () => {
     let touchStartX = 0;
     let touchStartY = 0;
     let lockedAxis: 'none' | 'vertical' | 'horizontal' = 'none';
-    let wheelAccum = 0;
-    let wheelDecayTimer: ReturnType<typeof setTimeout> | null = null;
     let holdTimer: ReturnType<typeof setTimeout> | null = null;
     let rafId: number | null = null;
     let pendingPullDelta: number | null = null;
@@ -2424,13 +2488,8 @@ export const FeedScreen: React.FC = () => {
       }
       pendingPullDelta = null;
       lastPullDelta = 0;
-      wheelAccum = 0;
       thresholdReachedAtRef.current = null;
       clearHoldTimer();
-      if (wheelDecayTimer) {
-        clearTimeout(wheelDecayTimer);
-        wheelDecayTimer = null;
-      }
       if (!refreshingRef.current) {
         applyPullDeltaImmediate(0);
       }
@@ -2513,80 +2572,20 @@ export const FeedScreen: React.FC = () => {
       }
     };
 
-    const handleWheel = (e: WheelEvent) => {
-      if (refreshingRef.current) return;
-      if (!isAtFeedTop()) {
-        if (wheelAccum > 0 || thresholdReachedAtRef.current !== null) {
-          resetPull();
-        }
-        return;
-      }
-
-      if (e.deltaY > 4) {
-        if (wheelAccum > 0 || pullStateRef.current.phase !== 'idle') {
-          resetPull();
-        }
-        return;
-      }
-
-      if (e.deltaY < -18 && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-        if (Date.now() - reachedTopAtRef.current < 650) {
-          return;
-        }
-        const maxWheelPull = PULL_REFRESH_DEADZONE + Math.ceil(PULL_REFRESH_MAX / 0.32) + 8;
-        wheelAccum = Math.min(maxWheelPull, wheelAccum + Math.min(34, Math.abs(e.deltaY) * 0.42));
-        applyPullDeltaImmediate(wheelAccum);
-
-        if (wheelDecayTimer) {
-          clearTimeout(wheelDecayTimer);
-        }
-
-        if (
-          thresholdReachedAtRef.current !== null &&
-          Date.now() - thresholdReachedAtRef.current >= PULL_REFRESH_HOLD_MS &&
-          pullStateRef.current.phase === 'ready' &&
-          pullStateRef.current.readyToRelease
-        ) {
-          wheelAccum = 0;
-          wheelDecayTimer = null;
-          thresholdReachedAtRef.current = null;
-          clearHoldTimer();
-          void onRefreshRef.current();
-          return;
-        }
-
-        wheelDecayTimer = setTimeout(() => {
-          wheelDecayTimer = null;
-          wheelAccum = 0;
-          lastPullDelta = 0;
-          thresholdReachedAtRef.current = null;
-          clearHoldTimer();
-          if (!refreshingRef.current) {
-            applyPullDeltaImmediate(0);
-          }
-        }, 600);
-      }
-    };
-
     node.addEventListener('touchstart', handleTouchStart, { passive: true });
     node.addEventListener('touchmove', handleTouchMove, { passive: false });
     node.addEventListener('touchend', handleTouchEndOrCancel, { passive: true });
     node.addEventListener('touchcancel', handleTouchEndOrCancel, { passive: true });
-    node.addEventListener('wheel', handleWheel, { passive: true });
 
     return () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
-      }
-      if (wheelDecayTimer) {
-        clearTimeout(wheelDecayTimer);
       }
       clearHoldTimer();
       node.removeEventListener('touchstart', handleTouchStart);
       node.removeEventListener('touchmove', handleTouchMove);
       node.removeEventListener('touchend', handleTouchEndOrCancel);
       node.removeEventListener('touchcancel', handleTouchEndOrCancel);
-      node.removeEventListener('wheel', handleWheel);
     };
   }, [isHydrated]);
 
@@ -3079,7 +3078,7 @@ export const FeedScreen: React.FC = () => {
     const shouldInsertBloomCheckpoints =
       selectedFilter === 'all' &&
       !searchQuery.trim() &&
-      renderedInfiniteItems.length >= 14;
+      totalInfiniteAvailable >= 14;
     let articleCount = 0;
     let checkpointCount = 0;
     const rows: FeedFlatListRow[] = [];
@@ -3151,7 +3150,7 @@ export const FeedScreen: React.FC = () => {
     renderedInfiniteFreshItems,
     scoredRevealedItems,
     renderedInfiniteEvergreenItems,
-    renderedInfiniteItems.length,
+    totalInfiniteAvailable,
     trackByIdMap,
     selectedFilter,
     searchQuery,
@@ -3281,15 +3280,7 @@ export const FeedScreen: React.FC = () => {
         />
       );
 
-      if (Platform.OS === 'web') {
-        return cardElement;
-      }
-
-      return (
-        <View onLayout={(e) => handleCardLayout(row.item.id, e.nativeEvent.layout.y, e.nativeEvent.layout.height)}>
-          {cardElement}
-        </View>
-      );
+      return cardElement;
     },
     [
       colors.surface,
@@ -3313,7 +3304,6 @@ export const FeedScreen: React.FC = () => {
       handleDismissCard,
       handleStartFocusTrack,
       handleCompleteHivemindStep,
-      handleCardLayout,
       feedCardWidth,
       width
     ]
@@ -3333,318 +3323,7 @@ export const FeedScreen: React.FC = () => {
     activeFeedOption !== 'history';
   const stickyHorizonBarHeight = isDesktop ? 56 : 64;
 
-  return (
-    <View style={[styles.container, { backgroundColor: colors.background }]}>
-      {/* Top Header: Reddit Desktop Header vs Mobile Header */}
-      {isDesktop ? (
-        <Suspense
-          fallback={
-            <View
-              style={{
-                height: 52,
-                backgroundColor: colors.surface,
-                borderBottomWidth: 1,
-                borderBottomColor: colors.borderSubtle
-              }}
-            />
-          }
-        >
-          <DesktopRedditHeader
-            searchQuery={searchQuery}
-            onSearchChange={setSearchQuery}
-            activeSpaceName={activeSpaceName}
-            selectedFilter={selectedFilter}
-            onSelectSpace={handleFilterChange}
-            onOpenHivemind={() => setShowHivemindModal(true)}
-          />
-        </Suspense>
-      ) : (
-        <Header onOpenHivemind={() => setShowHivemindModal(true)} />
-      )}
-
-      {/* Mobile Community Space Selector Bar (Only on mobile as global bar) */}
-      {!isDesktop && (
-        <View style={[styles.filterBarContainer, { backgroundColor: colors.surface, borderBottomColor: colors.borderSubtle }]}>
-          <View style={styles.filterBarInner}>
-            {renderSpacePills()}
-          </View>
-        </View>
-      )}
-
-      <View style={styles.operationStatusArea} pointerEvents="box-none">
-        <View style={styles.operationStatusOverlay} pointerEvents="box-none">
-        <FeedOperationBanner
-          isRunning={isCuratingLiveAi}
-          currentStage={curationStage}
-          lastResult={lastOperationResult}
-          pendingChangeCount={arrivalsBannerState.isVisible ? pendingBannerTotal : 0}
-          isScrolledDown={isScrolledDown}
-          onOpenReport={() => setShowReportModal(true)}
-          onScrollToTop={() => {
-            arrivalsBannerStateRef.current = INITIAL_ARRIVALS_BANNER_STATE;
-            setArrivalsBannerState(INITIAL_ARRIVALS_BANNER_STATE);
-            handleRevealPendingArrivals();
-          }}
-          colors={colors}
-          isDark={isDark}
-        />
-        </View>
-      </View>
-
-      {/* Main Virtualized Feed Scroll (Desktop Centered & Two-Column Layout) */}
-      <View
-        style={[
-          styles.mainLayoutWrapper,
-          isDesktop && styles.desktopLayoutWrapper,
-          { flex: 1, minHeight: 0 },
-          Platform.OS === 'web' ? ({ overflow: 'hidden' } as any) : undefined,
-          isDesktop && { paddingHorizontal: spacing.pageHorizontal }
-        ]}
-      >
-        {/* Feed Column (Center) */}
-        <View
-          ref={feedColumnRef}
-          style={[
-            styles.feedColumn,
-            isDesktop && styles.desktopFeedColumn,
-            { flex: 1, minHeight: 0, position: 'relative' },
-            Platform.OS === 'web' ? ({ overflow: 'hidden' } as any) : undefined
-          ]}
-        >
-          {/* Sticky Auto-Hide / Instant Scroll-Up-Reveal Horizon Switcher (Endless Stream only) */}
-          {isEndlessStreamMode && (
-            <FeedHorizonBar
-              activeSortMode={uiSortMode}
-              onSortChange={handleSortChange}
-              isDesktop={isDesktop}
-              isScrolledDown={isScrolledDown}
-              horizonBarVisible={horizonBarVisible}
-              horizonBarAnim={horizonBarAnim}
-              stickyHorizonBarHeight={stickyHorizonBarHeight}
-              onFocus={handleHorizonBarFocus}
-              onBlur={handleHorizonBarBlur}
-              isRunningManualPipeline={isRunningManualPipeline || isFlourishingChannel}
-              manualPipelineStageLabel={manualPipelineStageLabel || flourishStageText}
-              onRunManualResearchPipeline={handleRunManualResearchPipeline}
-              lastOperationResult={lastOperationResult}
-              onOpenReport={handleOpenReportModal}
-              refreshing={refreshing}
-              onRefresh={handleHorizonRefresh}
-              colors={colors}
-            />
-          )}
-
-          {/* 1-Tap "🚫 Weniger davon" Toast with Undo */}
-          {lastDismissedItem && (
-            <View
-              style={[
-                styles.simToastContainer,
-                {
-                  top: isEndlessStreamMode && horizonBarVisible ? stickyHorizonBarHeight + 10 : 12,
-                  backgroundColor: colors.surface,
-                  borderWidth: 1,
-                  borderColor: colors.accent,
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12
-                }
-              ]}
-            >
-              <Text style={[styles.simToastText, { color: colors.textPrimary, flex: 1 }]}>
-                Verstanden — weniger zu diesem Thema/dieser Quelle
-              </Text>
-              <TouchableOpacity
-                onPress={handleUndoDismissCard}
-                style={{
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderRadius: radius.pill,
-                  backgroundColor: colors.accent
-                }}
-                accessibilityRole="button"
-                accessibilityLabel="Rückgängig"
-              >
-                <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
-                  Rückgängig
-                </Text>
-              </TouchableOpacity>
-            </View>
-          )}
-
-          {/* Crisp Refresh & Status Toast */}
-          {simToast && !lastDismissedItem && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.simToastContainer,
-                {
-                  top: isEndlessStreamMode && horizonBarVisible ? stickyHorizonBarHeight + 10 : 12,
-                  backgroundColor: colors.accent
-                }
-              ]}
-            >
-              <Text accessibilityLiveRegion="polite" style={styles.simToastText}>
-                {simToast}
-              </Text>
-            </View>
-          )}
-
-          {/* Interactive Pull-to-Refresh Indicator (Touch + Trackpad Overscroll + Clickable Pill) */}
-          {pullState.phase !== 'idle' && (() => {
-            const isReady = pullState.phase === 'ready';
-            const isHolding = pullState.phase === 'holding';
-            const isRefreshingPhase = pullState.phase === 'refreshing';
-            const containerHeight = isRefreshingPhase
-              ? 60
-              : Math.max(52, Math.min(PULL_REFRESH_MAX + 8, Math.round(pullState.pullDistance + 12)));
-            const rotationDeg = `${Math.round(Math.max(0, Math.min(1, pullState.progress)) * 180)}deg`;
-            const pillOpacity =
-              isRefreshingPhase || isReady || isHolding
-                ? 1
-                : Math.min(1, 0.45 + pullState.progress * 0.55);
-            const pullLabel = isRefreshingPhase
-              ? selectedFilter !== 'all'
-                ? 'Kanal wird aktualisiert…'
-                : 'Lade frische Inhalte…'
-              : isReady
-              ? 'Loslassen zum Aktualisieren'
-              : isHolding
-              ? 'Kurz halten…'
-              : 'Weiter ziehen zum Aktualisieren…';
-            const pillBackground = isReady
-              ? colors.accent
-              : isRefreshingPhase || isHolding
-              ? colors.accentSubtle
-              : colors.surface;
-            const pillBorderColor =
-              isReady || isHolding || isRefreshingPhase ? colors.accent : colors.border;
-            const textColor = isReady
-              ? '#FFFFFF'
-              : isRefreshingPhase || isHolding
-              ? colors.accent
-              : colors.textPrimary;
-            const iconColor = isReady ? '#FFFFFF' : colors.accent;
-
-            return (
-              <View
-                style={{
-                  marginTop: isEndlessStreamMode ? stickyHorizonBarHeight + 2 : 6,
-                  width: '100%',
-                  height: containerHeight,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  overflow: 'hidden',
-                  paddingHorizontal: spacing.pageHorizontal
-                }}
-              >
-                <TouchableOpacity
-                  onPress={() => void onRefresh()}
-                  disabled={isRefreshingPhase}
-                  activeOpacity={0.85}
-                  accessibilityRole="button"
-                  accessibilityLabel={pullLabel}
-                  accessibilityState={{ busy: isRefreshingPhase }}
-                  style={{
-                    opacity: pillOpacity,
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    minHeight: 44,
-                    paddingHorizontal: 16,
-                    paddingVertical: 8,
-                    borderRadius: radius.pill,
-                    borderWidth: 1,
-                    gap: 8,
-                    backgroundColor: pillBackground,
-                    borderColor: pillBorderColor,
-                    shadowColor: isDark ? '#000000' : colors.accent,
-                    shadowOffset: { width: 0, height: 3 },
-                    shadowRadius: 8,
-                    shadowOpacity: isReady ? 0.24 : 0.08,
-                    elevation: 3
-                  }}
-                >
-                  {isRefreshingPhase ? (
-                    <ActivityIndicator size="small" color={colors.accent} style={{ marginRight: 2 }} />
-                  ) : (
-                    <View
-                      style={{
-                        width: 26,
-                        height: 26,
-                        borderRadius: 13,
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        backgroundColor: isReady ? 'rgba(255, 255, 255, 0.2)' : colors.accentSubtle,
-                        transform: [{ rotate: rotationDeg }]
-                      }}
-                    >
-                      <Ionicons
-                        name={isHolding ? 'time-outline' : 'refresh'}
-                        size={16}
-                        color={iconColor}
-                      />
-                    </View>
-                  )}
-                  <Text
-                    accessibilityLiveRegion="polite"
-                    numberOfLines={1}
-                    style={{
-                      fontFamily: typography.fontFamilies.sans,
-                      fontSize: typography.sizes.caption + 1,
-                      fontWeight: '700',
-                      letterSpacing: 0.1,
-                      color: textColor
-                    }}
-                  >
-                    {pullLabel}
-                  </Text>
-                </TouchableOpacity>
-              </View>
-            );
-          })()}
-
-          <FlatList
-            ref={flatListRef}
-            testID="feed-flatlist"
-            data={flatListData}
-            keyExtractor={(row) => row.key}
-            renderItem={renderFlatListItem}
-            contentContainerStyle={[
-              styles.scrollContent,
-              isDesktop && { paddingHorizontal: 0 },
-              {
-                paddingTop:
-                  pullState.phase !== 'idle'
-                    ? 6
-                    : isEndlessStreamMode
-                    ? stickyHorizonBarHeight + 10
-                    : 18
-              }
-            ]}
-            style={[
-              { flex: 1, minHeight: 0 },
-              Platform.OS === 'web'
-                ? ({ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' } as any)
-                : undefined
-            ]}
-            showsVerticalScrollIndicator={false}
-            onScroll={handleScroll}
-            scrollEventThrottle={Platform.OS === 'web' ? 32 : 16}
-            keyboardShouldPersistTaps="handled"
-            initialNumToRender={6}
-            maxToRenderPerBatch={3}
-            windowSize={9}
-            removeClippedSubviews={Platform.OS !== 'web'}
-            maintainVisibleContentPosition={Platform.OS === 'web' ? undefined : { minIndexForVisible: 0 }}
-            refreshControl={
-              <RefreshControl
-                refreshing={refreshing}
-                onRefresh={onRefresh}
-                tintColor={colors.accent}
-              />
-            }
-            ListHeaderComponent={(
+  const feedListHeaderElement = (
               <>
             {/* Global Active Space / Channel Header (Clean Subchannel Header + Single Flourish Button) */}
             {selectedFilter !== 'all' && (
@@ -4089,8 +3768,9 @@ export const FeedScreen: React.FC = () => {
               </View>
             )}
               </>
-            )}
-            ListEmptyComponent={(
+  );
+
+  const feedListEmptyElement = (
               <>
                 {activeFeedOption === 'live_news' && (
                   liveNewsLoading && liveNewsItems.length === 0 ? (
@@ -4287,8 +3967,10 @@ export const FeedScreen: React.FC = () => {
                     )
                   )}
               </>
-            )}
-            ListFooterComponent={(
+
+  );
+
+  const feedListFooterElement = (
               <>
                 {activeFeedOption !== 'live_news' &&
                   activeFeedOption !== 'classics' &&
@@ -4435,8 +4117,355 @@ export const FeedScreen: React.FC = () => {
                   </TouchableOpacity>
                 )}
               </>
-            )}
+
+  );
+
+  return (
+    <View style={[styles.container, { backgroundColor: colors.background }]}>
+      {/* Top Header: Reddit Desktop Header vs Mobile Header */}
+      {isDesktop ? (
+        <Suspense
+          fallback={
+            <View
+              style={{
+                height: 52,
+                backgroundColor: colors.surface,
+                borderBottomWidth: 1,
+                borderBottomColor: colors.borderSubtle
+              }}
+            />
+          }
+        >
+          <DesktopRedditHeader
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+            activeSpaceName={activeSpaceName}
+            selectedFilter={selectedFilter}
+            onSelectSpace={handleFilterChange}
+            onOpenHivemind={() => setShowHivemindModal(true)}
           />
+        </Suspense>
+      ) : (
+        <Header onOpenHivemind={() => setShowHivemindModal(true)} />
+      )}
+
+      {/* Mobile Community Space Selector Bar (Only on mobile as global bar) */}
+      {!isDesktop && (
+        <View style={[styles.filterBarContainer, { backgroundColor: colors.surface, borderBottomColor: colors.borderSubtle }]}>
+          <View style={styles.filterBarInner}>
+            {renderSpacePills()}
+          </View>
+        </View>
+      )}
+
+      <View style={styles.operationStatusArea} pointerEvents="box-none">
+        <View style={styles.operationStatusOverlay} pointerEvents="box-none">
+        <FeedOperationBanner
+          isRunning={isCuratingLiveAi}
+          currentStage={curationStage}
+          lastResult={lastOperationResult}
+          pendingChangeCount={arrivalsBannerState.isVisible ? pendingBannerTotal : 0}
+          isScrolledDown={isScrolledDown}
+          onOpenReport={() => setShowReportModal(true)}
+          onScrollToTop={() => {
+            arrivalsBannerStateRef.current = INITIAL_ARRIVALS_BANNER_STATE;
+            setArrivalsBannerState(INITIAL_ARRIVALS_BANNER_STATE);
+            handleRevealPendingArrivals();
+          }}
+          colors={colors}
+          isDark={isDark}
+        />
+        </View>
+      </View>
+
+      {/* Main Virtualized Feed Scroll (Desktop Centered & Two-Column Layout) */}
+      <View
+        style={[
+          styles.mainLayoutWrapper,
+          isDesktop && styles.desktopLayoutWrapper,
+          { flex: 1, minHeight: 0 },
+          Platform.OS === 'web' ? ({ overflow: 'hidden' } as any) : undefined,
+          isDesktop && { paddingHorizontal: spacing.pageHorizontal }
+        ]}
+      >
+        {/* Feed Column (Center) */}
+        <View
+          ref={feedColumnRef}
+          style={[
+            styles.feedColumn,
+            isDesktop && styles.desktopFeedColumn,
+            { flex: 1, minHeight: 0, position: 'relative' },
+            Platform.OS === 'web' ? ({ overflow: 'hidden' } as any) : undefined
+          ]}
+        >
+          {/* Sticky Auto-Hide / Instant Scroll-Up-Reveal Horizon Switcher (Endless Stream only) */}
+          {isEndlessStreamMode && (
+            <FeedHorizonBar
+              activeSortMode={uiSortMode}
+              onSortChange={handleSortChange}
+              isDesktop={isDesktop}
+              isScrolledDown={isScrolledDown}
+              horizonBarVisible={horizonBarVisible}
+              horizonBarAnim={horizonBarAnim}
+              stickyHorizonBarHeight={stickyHorizonBarHeight}
+              onFocus={handleHorizonBarFocus}
+              onBlur={handleHorizonBarBlur}
+              isRunningManualPipeline={isRunningManualPipeline || isFlourishingChannel}
+              manualPipelineStageLabel={manualPipelineStageLabel || flourishStageText}
+              onRunManualResearchPipeline={handleRunManualResearchPipeline}
+              lastOperationResult={lastOperationResult}
+              onOpenReport={handleOpenReportModal}
+              refreshing={refreshing}
+              onRefresh={handleHorizonRefresh}
+              colors={colors}
+            />
+          )}
+
+          {/* 1-Tap "🚫 Weniger davon" Toast with Undo */}
+          {lastDismissedItem && (
+            <View
+              style={[
+                styles.simToastContainer,
+                {
+                  top: isEndlessStreamMode && horizonBarVisible ? stickyHorizonBarHeight + 10 : 12,
+                  backgroundColor: colors.surface,
+                  borderWidth: 1,
+                  borderColor: colors.accent,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12
+                }
+              ]}
+            >
+              <Text style={[styles.simToastText, { color: colors.textPrimary, flex: 1 }]}>
+                Verstanden — weniger zu diesem Thema/dieser Quelle
+              </Text>
+              <TouchableOpacity
+                onPress={handleUndoDismissCard}
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: radius.pill,
+                  backgroundColor: colors.accent
+                }}
+                accessibilityRole="button"
+                accessibilityLabel="Rückgängig"
+              >
+                <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
+                  Rückgängig
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
+          {/* Crisp Refresh & Status Toast */}
+          {simToast && !lastDismissedItem && (
+            <View
+              pointerEvents="none"
+              style={[
+                styles.simToastContainer,
+                {
+                  top: isEndlessStreamMode && horizonBarVisible ? stickyHorizonBarHeight + 10 : 12,
+                  backgroundColor: colors.accent
+                }
+              ]}
+            >
+              <Text accessibilityLiveRegion="polite" style={styles.simToastText}>
+                {simToast}
+              </Text>
+            </View>
+          )}
+
+          {/* Interactive Pull-to-Refresh Indicator (Floating absolute overlay — never shifts feed layout) */}
+          {pullState.phase !== 'idle' && (() => {
+            const isReady = pullState.phase === 'ready';
+            const isHolding = pullState.phase === 'holding';
+            const isRefreshingPhase = pullState.phase === 'refreshing';
+            const containerHeight = isRefreshingPhase
+              ? 60
+              : Math.max(52, Math.min(PULL_REFRESH_MAX + 8, Math.round(pullState.pullDistance + 12)));
+            const rotationDeg = `${Math.round(Math.max(0, Math.min(1, pullState.progress)) * 180)}deg`;
+            const pillOpacity =
+              isRefreshingPhase || isReady || isHolding
+                ? 1
+                : Math.min(1, 0.45 + pullState.progress * 0.55);
+            const pullLabel = isRefreshingPhase
+              ? selectedFilter !== 'all'
+                ? 'Kanal wird aktualisiert…'
+                : 'Lade frische Inhalte…'
+              : isReady
+              ? 'Loslassen zum Aktualisieren'
+              : isHolding
+              ? 'Kurz halten…'
+              : 'Weiter ziehen zum Aktualisieren…';
+            const pillBackground = isReady
+              ? colors.accent
+              : isRefreshingPhase || isHolding
+              ? colors.accentSubtle
+              : colors.surface;
+            const pillBorderColor =
+              isReady || isHolding || isRefreshingPhase ? colors.accent : colors.border;
+            const textColor = isReady
+              ? '#FFFFFF'
+              : isRefreshingPhase || isHolding
+              ? colors.accent
+              : colors.textPrimary;
+            const iconColor = isReady ? '#FFFFFF' : colors.accent;
+
+            return (
+              <View
+                pointerEvents="box-none"
+                style={{
+                  position: 'absolute',
+                  top: isEndlessStreamMode ? stickyHorizonBarHeight + 6 : 8,
+                  left: 0,
+                  right: 0,
+                  zIndex: 25,
+                  height: containerHeight,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  overflow: 'hidden',
+                  paddingHorizontal: spacing.pageHorizontal
+                }}
+              >
+                <TouchableOpacity
+                  onPress={() => void onRefresh()}
+                  disabled={isRefreshingPhase}
+                  activeOpacity={0.85}
+                  accessibilityRole="button"
+                  accessibilityLabel={pullLabel}
+                  accessibilityState={{ busy: isRefreshingPhase }}
+                  style={{
+                    opacity: pillOpacity,
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    minHeight: 44,
+                    paddingHorizontal: 16,
+                    paddingVertical: 8,
+                    borderRadius: radius.pill,
+                    borderWidth: 1,
+                    gap: 8,
+                    backgroundColor: pillBackground,
+                    borderColor: pillBorderColor,
+                    shadowColor: isDark ? '#000000' : colors.accent,
+                    shadowOffset: { width: 0, height: 3 },
+                    shadowRadius: 8,
+                    shadowOpacity: isReady ? 0.24 : 0.08,
+                    elevation: 3
+                  }}
+                >
+                  {isRefreshingPhase ? (
+                    <ActivityIndicator size="small" color={colors.accent} style={{ marginRight: 2 }} />
+                  ) : (
+                    <View
+                      style={{
+                        width: 26,
+                        height: 26,
+                        borderRadius: 13,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        backgroundColor: isReady ? 'rgba(255, 255, 255, 0.2)' : colors.accentSubtle,
+                        transform: [{ rotate: rotationDeg }]
+                      }}
+                    >
+                      <Ionicons
+                        name={isHolding ? 'time-outline' : 'refresh'}
+                        size={16}
+                        color={iconColor}
+                      />
+                    </View>
+                  )}
+                  <Text
+                    accessibilityLiveRegion="polite"
+                    numberOfLines={1}
+                    style={{
+                      fontFamily: typography.fontFamilies.sans,
+                      fontSize: typography.sizes.caption + 1,
+                      fontWeight: '700',
+                      letterSpacing: 0.1,
+                      color: textColor
+                    }}
+                  >
+                    {pullLabel}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            );
+          })()}
+
+          {Platform.OS === 'web' ? (
+            <ScrollView
+              ref={webScrollViewRef}
+              testID="feed-flatlist"
+              style={[
+                { flex: 1, minHeight: 0 },
+                {
+                  touchAction: 'pan-y',
+                  WebkitOverflowScrolling: 'touch',
+                  overscrollBehavior: 'contain',
+                  overflowAnchor: 'auto'
+                } as any
+              ]}
+              contentContainerStyle={[
+                styles.scrollContent,
+                isDesktop && { paddingHorizontal: 0 },
+                {
+                  paddingTop: isEndlessStreamMode ? stickyHorizonBarHeight + 10 : 18
+                }
+              ]}
+              onScroll={handleScroll}
+              scrollEventThrottle={32}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+            >
+              {feedListHeaderElement}
+              {flatListData.length === 0
+                ? feedListEmptyElement
+                : flatListData.map((row) => (
+                    <React.Fragment key={row.key}>
+                      {renderFlatListItem({ item: row })}
+                    </React.Fragment>
+                  ))}
+              {feedListFooterElement}
+            </ScrollView>
+          ) : (
+            <FlatList
+              ref={flatListRef}
+              testID="feed-flatlist"
+              data={flatListData}
+              keyExtractor={(row) => row.key}
+              renderItem={renderFlatListItem}
+              contentContainerStyle={[
+                styles.scrollContent,
+                isDesktop && { paddingHorizontal: 0 },
+                {
+                  paddingTop: isEndlessStreamMode ? stickyHorizonBarHeight + 10 : 18
+                }
+              ]}
+              style={{ flex: 1, minHeight: 0 }}
+              showsVerticalScrollIndicator={false}
+              onScroll={handleScroll}
+              scrollEventThrottle={16}
+              keyboardShouldPersistTaps="handled"
+              initialNumToRender={6}
+              maxToRenderPerBatch={3}
+              windowSize={9}
+              removeClippedSubviews={true}
+              maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+              refreshControl={
+                <RefreshControl
+                  refreshing={refreshing}
+                  onRefresh={onRefresh}
+                  tintColor={colors.accent}
+                />
+              }
+              ListHeaderComponent={feedListHeaderElement}
+              ListEmptyComponent={feedListEmptyElement}
+              ListFooterComponent={feedListFooterElement}
+            />
+          )}
         </View>
 
         {/* Right Column: Sticky Desktop Community Sidebar */}

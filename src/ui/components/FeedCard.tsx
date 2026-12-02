@@ -35,7 +35,6 @@ import {
   optimizeImageUrl,
   upgradeImageResolutionUrl,
   assessEditorialImage,
-  computeEditorialImagePresentation,
   isTrustedMuseumOrArtDomain,
   isLikelyBannerOrLogoUrl,
   extractLoadedImageDimensions,
@@ -236,11 +235,9 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
   } = useAppActions();
 
   const [imageError, setImageError] = useState(false);
-  const [imageRejected, setImageRejected] = useState(false);
+  const [useContainedFallbackFit, setUseContainedFallbackFit] = useState(false);
   const [usedFallbackUrl, setUsedFallbackUrl] = useState(false);
   const [showImageLightbox, setShowImageLightbox] = useState(false);
-  const [naturalAspectRatio, setNaturalAspectRatio] = useState<number | null>(null);
-  const [naturalDims, setNaturalDims] = useState<{ width: number; height: number } | null>(null);
   const [showSimulatedReplies, setShowSimulatedReplies] = useState(false);
   const [markedHivemindDone, setMarkedHivemindDone] = useState<boolean>(Boolean(resolvedStepCompleted));
   const [dynamicTrackProgress, setDynamicTrackProgress] = useState<number | undefined>(resolvedTrackProgress);
@@ -313,11 +310,9 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
 
   useEffect(() => {
     setImageError(false);
-    setImageRejected(false);
+    setUseContainedFallbackFit(false);
     setUsedFallbackUrl(false);
-    setNaturalAspectRatio(null);
-    setNaturalDims(null);
-  }, [item.imageUrl, item.id]);
+  }, [item.imageUrl, item.artMeta?.highResImageUrl, item.id]);
 
   // Web Escape key listener to exit fullscreen lightbox effortlessly
   useEffect(() => {
@@ -463,16 +458,16 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     return isMemeCard ? optimizeImageUrl(rawItemUri, 800) : upgradeImageResolutionUrl(rawItemUri, 800);
   }, [rawItemUri, isMemeCard]);
 
+  const hasArtVisualSlot = isArtCard && Boolean(rawArtUri);
+
   const showAuthenticImage =
     !isArtCard &&
-    !imageError &&
-    !imageRejected &&
     isAuthenticCardImage(item) &&
     editorialAssessment.isValid &&
     !isLikelyBannerOrLogoUrl(item.imageUrl, publisherName, isMemeCard) &&
     Boolean(upgradedItemUri);
 
-  const activeVisualUri = isArtCard
+  const activeVisualUri = hasArtVisualSlot
     ? (usedFallbackUrl ? rawArtUri : (optimizeImageUrl(rawArtUri, 800) || rawArtUri))
     : showAuthenticImage
     ? (usedFallbackUrl ? rawItemUri : (upgradedItemUri || rawItemUri))
@@ -489,7 +484,9 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
       : (upgradeImageResolutionUrl(rawItemUri, 1200) || activeVisualUri);
   }, [showImageLightbox, activeVisualUri, usedFallbackUrl, isArtCard, isMemeCard, rawArtUri, rawItemUri]);
 
-  const hasValidImage = Boolean(activeVisualUri) && !imageError && !imageRejected;
+  // Frame-1 deterministic visual slot presence: never flips to false on image error so
+  // image container height, subtitle visibility, and body line clamping stay 100% height-stable.
+  const hasValidImage = hasArtVisualSlot || showAuthenticImage;
 
   const handleImageError = () => {
     const rawUri = isArtCard ? rawArtUri : rawItemUri;
@@ -497,48 +494,45 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
       setUsedFallbackUrl(true);
     } else {
       setImageError(true);
-      setImageRejected(true);
     }
   };
 
   const handleLoadedImageDimensions = (loadedW: number, loadedH: number) => {
     if (!(loadedW > 0) || !(loadedH > 0)) return;
-    const ratio = loadedW / loadedH;
     if (!isMemeCard && !isArtCard) {
+      const ratio = loadedW / loadedH;
       if (
+        !isYoutubeVideoCard &&
         !isTrustedArtImage &&
         (isLowResolutionEditorialImage(loadedW, loadedH) || ratio > 2.45)
       ) {
-        setImageRejected(true);
+        setUseContainedFallbackFit(true);
       }
       return;
     }
-    setNaturalDims({ width: loadedW, height: loadedH });
-    setNaturalAspectRatio(ratio);
   };
-
-  const imagePresentation = useMemo(
-    () =>
-      computeEditorialImagePresentation({
-        naturalWidth: naturalDims?.width,
-        naturalHeight: naturalDims?.height,
-        category: editorialAssessment.category,
-        isArt: isArtCard,
-        isMeme: isMemeCard,
-        viewportWidth: effectiveViewportWidth
-      }),
-    [naturalDims, editorialAssessment.category, isArtCard, isMemeCard, effectiveViewportWidth]
-  );
 
   const isStandardEditorialImage = !isMemeCard && !isArtCard && !isYoutubeVideoCard;
 
+  // 100% fixed stage heights from frame 1 across every card visual type (0px post-load reflow)
   const imageFrameHeight = isYoutubeVideoCard
     ? Math.round(cardInnerWidth / (16 / 9))
     : isStandardEditorialImage
     ? Math.round(Math.min(340, cardInnerWidth / 1.6))
-    : Math.round(
-        Math.min(imagePresentation.maxFrameHeight, cardInnerWidth / imagePresentation.frameAspectRatio)
-      );
+    : isArtCard
+    ? Math.round(Math.min(420, cardInnerWidth / (4 / 3)))
+    : Math.round(Math.min(380, cardInnerWidth / (4 / 3)));
+
+  const standardImageFitMode: 'contain' | 'cover' = isYoutubeVideoCard
+    ? 'cover'
+    : isMemeCard || useContainedFallbackFit
+    ? 'contain'
+    : 'cover';
+
+  const standardImageObjectPosition =
+    isYoutubeVideoCard || isMemeCard || useContainedFallbackFit
+      ? '50% 50%'
+      : editorialAssessment.objectPosition || '50% 18%';
 
   // Hide boilerplate feedText when it merely repeats HN metadata or comic alt-text punchline
   const shouldShowBodyText = Boolean(displayFeedText);
@@ -855,11 +849,11 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
       </TouchableOpacity>
 
       {/* 3. AUTHENTIC VISUALS: Uncropped Comics, Museum Artworks & High-Res Science/Editorial Photos */}
-      {isArtCard && (item.artMeta?.highResImageUrl || item.imageUrl) && !imageError && (
+      {hasArtVisualSlot && (
         <View style={[styles.artContainer, { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }]}>
           <TouchableOpacity
             activeOpacity={0.95}
-            onPress={() => setShowImageLightbox(true)}
+            onPress={() => (imageError ? handleCardPress() : setShowImageLightbox(true))}
             style={[
               styles.artImageWrapper,
               {
@@ -868,42 +862,51 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
               }
             ]}
           >
-            {Platform.OS === 'web' ? (
+            {imageError ? (
+              <View style={styles.editorialImageFallback}>
+                <Ionicons
+                  name="color-palette-outline"
+                  size={24}
+                  color={colors.textMuted}
+                  style={styles.editorialImageFallbackIcon}
+                />
+                <Text
+                  style={[styles.editorialImageFallbackText, { color: colors.textMuted }]}
+                  numberOfLines={1}
+                >
+                  {publisherName}
+                </Text>
+              </View>
+            ) : Platform.OS === 'web' ? (
               React.createElement('img', {
                 src: activeVisualUri,
                 alt: item.title,
                 loading: isEagerImage || isHero ? 'eager' : 'lazy',
                 decoding: 'async',
                 fetchPriority: isHero ? 'high' : isEagerImage ? 'auto' : 'low',
-                onLoad: (e: React.SyntheticEvent<HTMLImageElement>) => {
-                  const img = e.currentTarget;
-                  handleLoadedImageDimensions(img.naturalWidth, img.naturalHeight);
-                },
                 onError: handleImageError,
                 style: {
                   width: '100%',
                   height: '100%',
                   display: 'block',
-                  objectFit: imagePresentation.resizeMode,
-                  objectPosition: imagePresentation.objectPosition
+                  objectFit: 'contain',
+                  objectPosition: '50% 50%'
                 }
               })
             ) : (
               <Image
                 source={{ uri: activeVisualUri }}
                 style={styles.artImage}
-                resizeMode={imagePresentation.resizeMode}
-                onLoad={(e) => {
-                  const dims = extractLoadedImageDimensions(e);
-                  if (dims) handleLoadedImageDimensions(dims.width, dims.height);
-                }}
+                resizeMode="contain"
                 onError={handleImageError}
               />
             )}
-            <View style={styles.zoomBadgeOverlay}>
-              <Ionicons name="expand-outline" size={12} color="#FFFFFF" style={{ marginRight: 4 }} />
-              <Text style={styles.zoomBadgeText}>Vollbild</Text>
-            </View>
+            {!imageError && (
+              <View style={styles.zoomBadgeOverlay}>
+                <Ionicons name="expand-outline" size={12} color="#FFFFFF" style={{ marginRight: 4 }} />
+                <Text style={styles.zoomBadgeText}>Vollbild</Text>
+              </View>
+            )}
             <View style={styles.artMuseumPlaque}>
               <Ionicons name="color-palette-outline" size={14} color="#F59E0B" style={{ marginRight: 6 }} />
               <Text style={styles.artMuseumPlaqueText} numberOfLines={1}>
@@ -992,7 +995,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
             onPress={() =>
               isYoutubeVideoCard
                 ? handlePlayYoutubeInline()
-                : isMemeCard
+                : isMemeCard && !imageError
                 ? setShowImageLightbox(true)
                 : handleCardPress()
             }
@@ -1006,7 +1009,9 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
               isMemeCard ? styles.comicStageContainer : styles.imageContainer,
               {
                 height: imageFrameHeight,
-                backgroundColor: isMemeCard
+                backgroundColor: imageError
+                  ? colors.surfaceSecondary
+                  : isMemeCard
                   ? '#FFFFFF'
                   : isYoutubeVideoCard
                   ? '#0B0F19'
@@ -1014,24 +1019,58 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
               }
             ]}
           >
-            {Platform.OS === 'web' ? (
+            {imageError ? (
+              isYoutubeVideoCard ? (
+                <View style={styles.youtubeImageFallbackHeader} pointerEvents="none">
+                  <Ionicons
+                    name="videocam-outline"
+                    size={14}
+                    color={colors.textMuted}
+                    style={{ marginRight: 5, opacity: 0.7 }}
+                  />
+                  <Text
+                    style={[styles.editorialImageFallbackText, { color: colors.textMuted, textAlign: 'left' }]}
+                    numberOfLines={1}
+                  >
+                    {publisherName}
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.editorialImageFallback}>
+                  <Ionicons
+                    name={isMemeCard ? 'happy-outline' : 'image-outline'}
+                    size={24}
+                    color={colors.textMuted}
+                    style={styles.editorialImageFallbackIcon}
+                  />
+                  <Text
+                    style={[styles.editorialImageFallbackText, { color: colors.textMuted }]}
+                    numberOfLines={1}
+                  >
+                    {publisherName}
+                  </Text>
+                </View>
+              )
+            ) : Platform.OS === 'web' ? (
               React.createElement('img', {
                 src: activeVisualUri,
                 alt: item.title,
                 loading: isEagerImage || isHero ? 'eager' : 'lazy',
                 decoding: 'async',
                 fetchPriority: isHero ? 'high' : isEagerImage ? 'auto' : 'low',
-                onLoad: (e: React.SyntheticEvent<HTMLImageElement>) => {
-                  const img = e.currentTarget;
-                  handleLoadedImageDimensions(img.naturalWidth, img.naturalHeight);
-                },
+                onLoad: isStandardEditorialImage
+                  ? (e: React.SyntheticEvent<HTMLImageElement>) => {
+                      const img = e.currentTarget;
+                      handleLoadedImageDimensions(img.naturalWidth, img.naturalHeight);
+                    }
+                  : undefined,
                 onError: handleImageError,
                 style: {
                   width: '100%',
                   height: '100%',
                   display: 'block',
-                  objectFit: isYoutubeVideoCard || isStandardEditorialImage ? 'cover' : imagePresentation.resizeMode,
-                  objectPosition: isYoutubeVideoCard ? '50% 50%' : imagePresentation.objectPosition
+                  objectFit: standardImageFitMode,
+                  objectPosition: standardImageObjectPosition
                 }
               })
             ) : (
@@ -1039,16 +1078,19 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
                 source={{ uri: activeVisualUri }}
                 style={[
                   styles.cardImage,
-                  isMemeCard && styles.comicImage,
-                  { objectPosition: isYoutubeVideoCard ? '50% 50%' : imagePresentation.objectPosition } as any
+                  isMemeCard && styles.comicImage
                 ]}
-                resizeMode={isYoutubeVideoCard || isStandardEditorialImage ? 'cover' : imagePresentation.resizeMode}
-                onLoad={(e) => {
-                  const dims = extractLoadedImageDimensions(e);
-                  if (dims) {
-                    handleLoadedImageDimensions(dims.width, dims.height);
-                  }
-                }}
+                resizeMode={standardImageFitMode}
+                onLoad={
+                  isStandardEditorialImage
+                    ? (e) => {
+                        const dims = extractLoadedImageDimensions(e);
+                        if (dims) {
+                          handleLoadedImageDimensions(dims.width, dims.height);
+                        }
+                      }
+                    : undefined
+                }
                 onError={handleImageError}
               />
             )}
@@ -1067,13 +1109,13 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
                 </View>
               </>
             )}
-            {isMemeCard && (
+            {isMemeCard && !imageError && (
               <View style={styles.zoomBadgeOverlay}>
                 <Ionicons name="expand-outline" size={12} color="#FFFFFF" style={{ marginRight: 4 }} />
                 <Text style={styles.zoomBadgeText}>Comic vergrößern</Text>
               </View>
             )}
-            {item.imageCredit && (
+            {!imageError && item.imageCredit && (
               <View style={styles.imageCreditOverlay}>
                 <Text style={styles.imageCreditText} numberOfLines={1}>
                   {item.imageCredit}
@@ -1543,7 +1585,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
       </View>
 
       {/* Fullscreen Comic & Artwork Zoom Lightbox */}
-      {Boolean(activeVisualUri) && (
+      {Boolean(activeVisualUri) && !imageError && (
         <Modal
           visible={showImageLightbox}
           transparent
@@ -1591,14 +1633,26 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
                 accessibilityRole="button"
                 accessibilityLabel="Vollbild durch Antippen schließen"
               >
-                <Image
-                  source={{ uri: lightboxVisualUri }}
-                  style={[
-                    styles.lightboxImage,
-                    naturalAspectRatio ? { aspectRatio: naturalAspectRatio } : { height: 540 }
-                  ]}
-                  resizeMode="contain"
-                />
+                {Platform.OS === 'web' ? (
+                  React.createElement('img', {
+                    src: lightboxVisualUri,
+                    alt: item.title,
+                    style: {
+                      maxWidth: '100%',
+                      maxHeight: '76vh',
+                      width: 'auto',
+                      height: 'auto',
+                      display: 'block',
+                      objectFit: 'contain'
+                    }
+                  })
+                ) : (
+                  <Image
+                    source={{ uri: lightboxVisualUri }}
+                    style={[styles.lightboxImage, { height: 540 }]}
+                    resizeMode="contain"
+                  />
+                )}
               </TouchableOpacity>
 
               {item.memeMeta?.punchline && (
@@ -2541,5 +2595,32 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '700',
     flexShrink: 1
+  },
+  editorialImageFallback: {
+    flex: 1,
+    width: '100%',
+    height: '100%',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: spacing.lg,
+    gap: 6
+  },
+  editorialImageFallbackIcon: {
+    opacity: 0.55
+  },
+  editorialImageFallbackText: {
+    fontSize: 12,
+    fontWeight: '600',
+    opacity: 0.72,
+    textAlign: 'center',
+    maxWidth: '85%'
+  },
+  youtubeImageFallbackHeader: {
+    position: 'absolute',
+    top: 10,
+    left: 12,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'center'
   }
 });
