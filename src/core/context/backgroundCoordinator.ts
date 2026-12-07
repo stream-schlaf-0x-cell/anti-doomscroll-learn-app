@@ -25,6 +25,7 @@ export interface BackgroundCoordinatorDeps {
     unseenFreshCount: number;
   }) => Promise<FeedItem[]>;
   runAiNewsroom?: (items: FeedItem[]) => Promise<FeedItem[]>;
+  getExcludedNewsroomIds?: () => Set<string>;
   runPeriodicLiveCheck?: () => Promise<FeedItem[]>;
   onItemsAdded?: (items: FeedItem[], shouldRecompute: boolean) => Promise<void> | void;
   quietDelayMs?: number;
@@ -224,7 +225,13 @@ export class BackgroundCoordinator {
       if (this.deps.runAiNewsroom) {
         try {
           ranNewsroom = true;
-          const newsroomItems = await this.deps.runAiNewsroom(this.deps.getRepoItems());
+          const excluded = this.deps.getExcludedNewsroomIds?.();
+          const repoItems = this.deps.getRepoItems();
+          const newsroomCandidates =
+            excluded && excluded.size > 0
+              ? repoItems.filter(item => !excluded.has(item.id))
+              : repoItems;
+          const newsroomItems = await this.deps.runAiNewsroom(newsroomCandidates);
           if (!this.stopped && newsroomItems.length > 0) {
             addedCount += newsroomItems.length;
             await this.deps.onItemsAdded?.(newsroomItems, false);

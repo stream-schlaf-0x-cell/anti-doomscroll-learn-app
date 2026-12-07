@@ -49,11 +49,13 @@ import { upgradeImageResolutionUrl, optimizeImageUrl } from '../../core/utils/im
 import { FeedOperationBanner } from '../../ui/components/FeedOperationBanner';
 import { FeedHorizonBar } from '../../ui/components/FeedHorizonBar';
 import { FeedChannelBanner } from '../../ui/components/FeedChannelBanner';
+import { AiOverviewCard } from '../../ui/components/AiOverviewCard';
 import { FeedOperationResult, defaultFeedOperationManager } from '../../core/feed/FeedOperationManager';
+import { RecursiveLearningEngine } from '../../core/recommendations/recursiveLearningEngine';
 import {
   holdFeedPresentation,
   prependRevealedItems,
-  applyScrollFreeze,
+  applyImmutableSessionLock,
   ArrivalsBannerState,
   INITIAL_ARRIVALS_BANNER_STATE,
   evaluateArrivalsBannerVisibility
@@ -291,12 +293,14 @@ export const FeedScreen: React.FC = () => {
     scheduleCloudSyncPush,
     feedScrollToTopSignal,
     wakeRefreshSignal,
-    lastWakeWasNewDay
+    lastWakeWasNewDay,
+    registerRenderedFeedIds
   } = useApp();
   const { width } = useWindowDimensions();
   const isDesktop = width >= 960;
   const feedCardWidth = isDesktop ? Math.min(width - 340, 740) : Math.min(width - 24, 740);
   const soundGroundingEnabled = isFeatureEnabled(profile, 'sound_grounding');
+  const quickTakeawaysEnabled = isFeatureEnabled(profile, 'card_quick_takeaways');
 
   const [sortMode, setSortMode] = useState<FeedSortMode>('for_you');
   const [uiSortMode, setUiSortMode] = useState<FeedSortMode>(sortMode);
@@ -441,6 +445,10 @@ export const FeedScreen: React.FC = () => {
   const lastScopeForFreezeRef = React.useRef<string>('');
   const revealScrollGraceUntilRef = React.useRef<number>(0);
   const frozenRenderedFreshRef = React.useRef<ScoredFeedItem[]>([]);
+  const committedSessionIdsRef = React.useRef<Set<string>>(new Set());
+  const hasUnlockedFallbackOnceRef = React.useRef<boolean>(false);
+  const sessionFrozenRenderedRef = React.useRef<ScoredFeedItem[]>([]);
+  const lastCommittedScopeRef = React.useRef<string>('');
   const newArrivalsQueueRef = React.useRef<ScoredFeedItem[]>([]);
   const [pendingStreamArrivals, setPendingStreamArrivals] = useState<ScoredFeedItem[]>([]);
   const [isLoadingToday, setIsLoadingToday] = useState<boolean>(false);
@@ -475,6 +483,9 @@ export const FeedScreen: React.FC = () => {
     defaultFeedOperationManager.clearAutomaticPins();
     lockedTopItemIdsRef.current = null;
     hasCommittedInitialViewportRef.current = false;
+    hasUnlockedFallbackOnceRef.current = false;
+    committedSessionIdsRef.current.clear();
+    sessionFrozenRenderedRef.current = [];
     newArrivalsQueueRef.current = [];
     frozenRenderedFreshRef.current = [];
     revealScrollGraceUntilRef.current = Date.now() + 800;
@@ -504,23 +515,24 @@ export const FeedScreen: React.FC = () => {
     }
   }, [scrollToFeedTop, setHorizonBarVisibility, syncSeenStateFromService]);
 
-  // Wake-on-Focus & New-Day Signal Handler: refreshes seen filter and unlocks yesterday's frozen viewport
+  // Wake-on-Focus & New-Day Signal Handler: refreshes seen filter and unlocks yesterday's frozen viewport ONLY on true new calendar day
   const lastHandledWakeSignalRef = React.useRef<number>(wakeRefreshSignal);
   React.useEffect(() => {
     if (wakeRefreshSignal <= lastHandledWakeSignalRef.current) return;
     lastHandledWakeSignalRef.current = wakeRefreshSignal;
-    sessionStartedAt.current = Date.now();
     syncSeenStateFromService();
-    if (lastWakeWasNewDay || scrollOffsetYRef.current < 80) {
+    if (lastWakeWasNewDay) {
+      sessionStartedAt.current = Date.now();
       lockedTopItemIdsRef.current = null;
       hasCommittedInitialViewportRef.current = false;
+      hasUnlockedFallbackOnceRef.current = false;
+      committedSessionIdsRef.current.clear();
+      sessionFrozenRenderedRef.current = [];
       frozenRenderedFreshRef.current = [];
       newArrivalsQueueRef.current = [];
       setPendingStreamArrivals([]);
       setPendingNewItemIds([]);
-      if (lastWakeWasNewDay) {
-        scrollToFeedTop(false);
-      }
+      scrollToFeedTop(false);
     }
   }, [wakeRefreshSignal, lastWakeWasNewDay, syncSeenStateFromService, scrollToFeedTop]);
   const [curatedSelection, setCuratedSelection] = useState<{
@@ -686,7 +698,7 @@ export const FeedScreen: React.FC = () => {
       if (unseen.length > 0 && feedRepository.addItems) {
         for (const it of unseen) injectedLiveNewsIdsRef.current.add(it.id);
         feedRepository.addItems(unseen, { operationType: 'background_sync', pinInserted: false });
-        if (sortMode === 'today' && scrollOffsetYRef.current < 120) {
+        if (sortMode === 'today' && committedSessionIdsRef.current.size === 0) {
           lockedTopItemIdsRef.current = null;
           hasCommittedInitialViewportRef.current = false;
         }
@@ -717,7 +729,7 @@ export const FeedScreen: React.FC = () => {
           if (unseen.length > 0 && feedRepository.addItems) {
             for (const it of unseen) injectedLiveNewsIdsRef.current.add(it.id);
             feedRepository.addItems(unseen, { operationType: 'background_sync', pinInserted: false });
-            if (scrollOffsetYRef.current < 120) {
+            if (committedSessionIdsRef.current.size === 0) {
               lockedTopItemIdsRef.current = null;
               hasCommittedInitialViewportRef.current = false;
             }
@@ -893,6 +905,9 @@ export const FeedScreen: React.FC = () => {
     // Immediately clear all queues, freeze buffers, and banner state before scrolling
     revealScrollGraceUntilRef.current = Date.now() + 1400;
     newArrivalsQueueRef.current = [];
+    hasUnlockedFallbackOnceRef.current = false;
+    committedSessionIdsRef.current.clear();
+    sessionFrozenRenderedRef.current = [];
     frozenRenderedFreshRef.current = [];
     setPendingStreamArrivals([]);
     setPendingNewItemIds([]);
@@ -969,6 +984,9 @@ export const FeedScreen: React.FC = () => {
         revealScrollGraceUntilRef.current = Date.now() + 1400;
         lockedTopItemIdsRef.current = null;
         hasCommittedInitialViewportRef.current = false;
+        hasUnlockedFallbackOnceRef.current = false;
+        committedSessionIdsRef.current.clear();
+        sessionFrozenRenderedRef.current = [];
         frozenRenderedFreshRef.current = [];
         newArrivalsQueueRef.current = [];
         setPendingStreamArrivals([]);
@@ -1051,6 +1069,9 @@ export const FeedScreen: React.FC = () => {
       sessionStartedAt.current = Date.now();
       lockedTopItemIdsRef.current = null;
       hasCommittedInitialViewportRef.current = false;
+      hasUnlockedFallbackOnceRef.current = false;
+      committedSessionIdsRef.current.clear();
+      sessionFrozenRenderedRef.current = [];
       newArrivalsQueueRef.current = [];
       frozenRenderedFreshRef.current = [];
       revealScrollGraceUntilRef.current = Date.now() + 1000;
@@ -1197,6 +1218,9 @@ export const FeedScreen: React.FC = () => {
     sessionStartedAt.current = Date.now();
     lockedTopItemIdsRef.current = null;
     hasCommittedInitialViewportRef.current = false;
+    hasUnlockedFallbackOnceRef.current = false;
+    committedSessionIdsRef.current.clear();
+    sessionFrozenRenderedRef.current = [];
     frozenRenderedFreshRef.current = [];
     newArrivalsQueueRef.current = [];
     setSelectedFilter(filter);
@@ -1459,6 +1483,14 @@ export const FeedScreen: React.FC = () => {
 
   // Combined endless stream with O(1) Space Lookup, Always-On "Frisch kuratiert" Quality Gate & Sliding-Window Bloom-Ranking
   const latestInfiniteInterleavedBase = useMemo(() => {
+    if (lastCommittedScopeRef.current !== presentationScope) {
+      lastCommittedScopeRef.current = presentationScope;
+      committedSessionIdsRef.current.clear();
+      hasUnlockedFallbackOnceRef.current = false;
+      sessionFrozenRenderedRef.current = [];
+      frozenRenderedFreshRef.current = [];
+    }
+
     // Fast O(1) space slice when a specific c/... handle is selected
     const targetSpaceHandle = selectedFilter !== 'all' ? selectedSpaceContext?.targetHandle : null;
     const candidateEntries = targetSpaceHandle
@@ -1492,16 +1524,19 @@ export const FeedScreen: React.FC = () => {
     const unseenCandidates: ScoredFeedItem[] = [];
 
     for (const item of curatedPool) {
-      if (refreshRotatedIdsRef.current.has(item.id)) {
+      if (dismissedSet.has(item.id) || refreshRotatedIdsRef.current.has(item.id)) {
         continue;
       }
-      const rec = seenRecordMap.get(item.id);
-      const isAlreadySeen = seenIds.has(item.id);
+      const isCommittedSessionItem = committedSessionIdsRef.current.has(item.id);
+      if (!isCommittedSessionItem) {
+        const rec = seenRecordMap.get(item.id);
+        const isAlreadySeen = seenIds.has(item.id);
 
-      if (rec || isAlreadySeen) {
-        const firstSeen = rec ? new Date(rec.firstSeenAt).getTime() : 0;
-        if (!rec || isNaN(firstSeen) || firstSeen < cutoffMs) {
-          continue;
+        if (rec || isAlreadySeen) {
+          const firstSeen = rec ? new Date(rec.firstSeenAt).getTime() : 0;
+          if (!rec || isNaN(firstSeen) || firstSeen < cutoffMs) {
+            continue;
+          }
         }
       }
       unseenCandidates.push(item);
@@ -1533,7 +1568,7 @@ export const FeedScreen: React.FC = () => {
     }
 
     return combinedSorted;
-  }, [preSanitizedMasterPool, selectedSpaceContext, matchesSelectedSpace, filterByQuery, rankingProfile, getCachedScoredItem, selectedFilter, searchQuery, activeHivemindTrackId, sortMode, pinnedIds, seenIds, seenRecordMap, hivemindTracks]);
+  }, [preSanitizedMasterPool, selectedSpaceContext, matchesSelectedSpace, filterByQuery, rankingProfile, getCachedScoredItem, selectedFilter, searchQuery, activeHivemindTrackId, sortMode, pinnedIds, seenIds, seenRecordMap, hivemindTracks, presentationScope, dismissedSet]);
   const infiniteInterleavedBase = useReadingStableFeed(latestInfiniteInterleavedBase, isScrolledDown, presentationScope);
 
   // Viewport Top-Lock (Zero-Flicker Boot): Lock the visible top 12 cards immediately on frame 1
@@ -1542,6 +1577,8 @@ export const FeedScreen: React.FC = () => {
   const lockedInfiniteResult = useMemo(() => {
     if (previousScopeRef.current !== presentationScope) {
       previousScopeRef.current = presentationScope;
+      hasUnlockedFallbackOnceRef.current = false;
+      sessionFrozenRenderedRef.current = [];
       if (infiniteInterleavedBase.length > 0) {
         lockedTopItemIdsRef.current = infiniteInterleavedBase.slice(0, 12).map(i => i.id);
         hasCommittedInitialViewportRef.current = true;
@@ -1577,15 +1614,25 @@ export const FeedScreen: React.FC = () => {
     const itemMap = new Map(infiniteInterleavedBase.map(i => [i.id, i]));
 
     const lockedSurvivingCount = lockedIds.filter(id => itemMap.has(id)).length;
-    const shouldUnlockVaultFallback = shouldUnlockFallbackTopLock(
+    const rawShouldUnlockFallback = shouldUnlockFallbackTopLock(
       lockedIds,
       infiniteInterleavedBase
     );
+    const shouldUnlockVaultFallback =
+      rawShouldUnlockFallback &&
+      scrollOffsetYRef.current <= 2 &&
+      !hasUnlockedFallbackOnceRef.current;
     if (
       infiniteInterleavedBase.length > 0 &&
       (shouldUnlockVaultFallback ||
         lockedSurvivingCount < Math.min(6, lockedIds.length))
     ) {
+      if (shouldUnlockVaultFallback) {
+        hasUnlockedFallbackOnceRef.current = true;
+        sessionFrozenRenderedRef.current = [];
+        frozenRenderedFreshRef.current = [];
+        committedSessionIdsRef.current.clear();
+      }
       lockedTopItemIdsRef.current = infiniteInterleavedBase.slice(0, 12).map(i => i.id);
       return {
         items: infiniteInterleavedBase,
@@ -1690,28 +1737,39 @@ export const FeedScreen: React.FC = () => {
 
   const renderedInfiniteFreshItems = useMemo(() => {
     if (lastScopeForFreezeRef.current !== presentationScope) {
+      sessionFrozenRenderedRef.current = [];
       frozenRenderedFreshRef.current = [];
       newArrivalsQueueRef.current = [];
+      committedSessionIdsRef.current.clear();
+      hasUnlockedFallbackOnceRef.current = false;
       lastScopeForFreezeRef.current = presentationScope;
     }
 
     const freshBatch = lockedInfiniteBase.slice(0, Math.min(visibleInfiniteCount, lockedInfiniteBase.length));
-    const bootSettled =
-      hydratedAtRef.current !== null && Date.now() >= hydratedAtRef.current + 3500;
-    const effectiveScrollOffset =
-      bootSettled && Date.now() >= revealScrollGraceUntilRef.current ? scrollOffsetYRef.current : 0;
-
-    const frozen = applyScrollFreeze(
-      frozenRenderedFreshRef.current,
+    const frozen = applyImmutableSessionLock(
+      sessionFrozenRenderedRef.current,
       freshBatch,
-      effectiveScrollOffset,
       pendingStreamArrivals,
-      80
+      {
+        preserveRenderedContent: true,
+        dismissedIds: dismissedSet
+      }
     );
-    newArrivalsQueueRef.current = effectiveScrollOffset > 80 ? frozen.queuedArrivals : [];
+    newArrivalsQueueRef.current = frozen.queuedArrivals;
+    sessionFrozenRenderedRef.current = frozen.items;
     frozenRenderedFreshRef.current = frozen.items;
+    for (const dismissedId of dismissedSet) {
+      committedSessionIdsRef.current.delete(dismissedId);
+    }
+    for (const item of frozen.items) {
+      committedSessionIdsRef.current.add(item.id);
+    }
     return frozen.items;
-  }, [lockedInfiniteBase, visibleInfiniteCount, pendingStreamArrivals, presentationScope]);
+  }, [lockedInfiniteBase, visibleInfiniteCount, pendingStreamArrivals, presentationScope, dismissedSet]);
+
+  React.useEffect(() => {
+    registerRenderedFeedIds?.(Array.from(committedSessionIdsRef.current));
+  }, [renderedInfiniteFreshItems, registerRenderedFeedIds]);
 
   React.useEffect(() => {
     if (newArrivalsQueueRef.current.length > pendingStreamArrivals.length) {
@@ -1889,6 +1947,9 @@ export const FeedScreen: React.FC = () => {
         revealScrollGraceUntilRef.current = Date.now() + 1400;
         lockedTopItemIdsRef.current = null;
         hasCommittedInitialViewportRef.current = false;
+        hasUnlockedFallbackOnceRef.current = false;
+        committedSessionIdsRef.current.clear();
+        sessionFrozenRenderedRef.current = [];
         frozenRenderedFreshRef.current = [];
         newArrivalsQueueRef.current = [];
         setPendingStreamArrivals([]);
@@ -2102,6 +2163,7 @@ export const FeedScreen: React.FC = () => {
         : 820;
     const vBottom = vTop + Math.max(320, measuredH);
     const newlyVisibleIds: string[] = [];
+    const newlyVisibleItems: ScoredFeedItem[] = [];
 
     let hasAnyMeasuredLayout = false;
     for (const item of currentFeedItems) {
@@ -2115,6 +2177,7 @@ export const FeedScreen: React.FC = () => {
       if (cardTop + 45 <= vBottom && cardBottom - 45 >= vTop) {
         recordedViewportIdsRef.current.add(item.id);
         newlyVisibleIds.push(item.id);
+        newlyVisibleItems.push(item);
       }
     }
 
@@ -2128,12 +2191,14 @@ export const FeedScreen: React.FC = () => {
         if (!item || recordedViewportIdsRef.current.has(item.id)) continue;
         recordedViewportIdsRef.current.add(item.id);
         newlyVisibleIds.push(item.id);
+        newlyVisibleItems.push(item);
       }
     }
 
     if (newlyVisibleIds.length > 0) {
       void recordCardAppearances(newlyVisibleIds);
       void seenImpressionsService.recordSeen(newlyVisibleIds);
+      RecursiveLearningEngine.recordPassiveImpressions(newlyVisibleItems);
       scheduleCloudSyncPush();
     }
   }, [activeFeedOption, currentFeedItems, recordCardAppearances, scheduleCloudSyncPush]);
@@ -3244,6 +3309,8 @@ export const FeedScreen: React.FC = () => {
               isDark={isDark}
               palette={palette}
               enableSoundGrounding={soundGroundingEnabled}
+              enableQuickTakeaways={quickTakeawaysEnabled}
+              cardIndex={row.cardIndex}
               isHero={row.isHero}
               isEagerImage={row.cardIndex < 10}
               isFocused={row.isFocused}
@@ -3264,6 +3331,8 @@ export const FeedScreen: React.FC = () => {
           isDark={isDark}
           palette={palette}
           enableSoundGrounding={soundGroundingEnabled}
+          enableQuickTakeaways={quickTakeawaysEnabled}
+          cardIndex={row.cardIndex}
           isHero={row.isHero}
           isEagerImage={row.cardIndex < 10}
           isFocused={row.isFocused}
@@ -3298,6 +3367,7 @@ export const FeedScreen: React.FC = () => {
       isDark,
       palette,
       soundGroundingEnabled,
+      quickTakeawaysEnabled,
       expandedCardIds,
       getKurzCheckToggleHandler,
       handleInvestigateTopic,
@@ -3337,6 +3407,14 @@ export const FeedScreen: React.FC = () => {
                 onEditChannel={handleEditChannelFromBanner}
                 onResetFilter={handleResetFilterFromBanner}
                 colors={colors}
+              />
+            )}
+
+            {selectedFilter.toLowerCase() === 'c/acceleration' && (
+              <AiOverviewCard
+                items={lockedInfiniteBase}
+                colors={colors}
+                onOpenUrl={openExternalInBrowser}
               />
             )}
 
@@ -3879,6 +3957,10 @@ export const FeedScreen: React.FC = () => {
                                     setLiveNewsItems(fresh);
                                     lockedTopItemIdsRef.current = null;
                                     hasCommittedInitialViewportRef.current = false;
+                                    hasUnlockedFallbackOnceRef.current = false;
+                                    committedSessionIdsRef.current.clear();
+                                    sessionFrozenRenderedRef.current = [];
+                                    frozenRenderedFreshRef.current = [];
                                     return recomputeFeed();
                                   }
                                   return handleRunManualResearchPipeline();
@@ -4452,7 +4534,8 @@ export const FeedScreen: React.FC = () => {
               initialNumToRender={6}
               maxToRenderPerBatch={3}
               windowSize={9}
-              removeClippedSubviews={true}
+              removeClippedSubviews={false}
+              updateCellsBatchingPeriod={24}
               maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
               refreshControl={
                 <RefreshControl

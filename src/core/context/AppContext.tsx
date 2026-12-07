@@ -365,6 +365,7 @@ interface AppContextValue {
   applyPairingCode: (code: string) => Promise<boolean>;
   getPairingBundle: () => Promise<{ pairingCode: string; pairingUrl: string; qrDataUrl: string }>;
   scheduleCloudSyncPush: () => void;
+  registerRenderedFeedIds?: (ids: string[]) => void;
 }
 
 const DISMISSED_ITEMS_STORAGE_KEY = '@atem:dismissed_items:v1';
@@ -452,6 +453,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const feedRecomputeVersion = useRef<number>(0);
   const storageGenerationRef = useRef<number>(0);
   const backgroundCoordinatorRef = useRef<BackgroundCoordinator | null>(null);
+  const renderedFeedIdsRef = useRef<Set<string>>(new Set());
+  const registerRenderedFeedIds = useCallback((ids: string[]) => {
+    renderedFeedIdsRef.current = new Set(ids);
+  }, []);
 
   const resolveFeedItemById = useCallback(async (id: string): Promise<FeedItem | null> => {
     const fromRefs =
@@ -1040,6 +1045,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         feedRepository.hydrateFromBootDeck?.(),
         feedRepository.ensureInitialized?.(),
         seenImpressionsService.getSeenIds(),
+        seenImpressionsService.getSeenRecordMap(),
         hivemindLearningService.getTracks()
       ]);
 
@@ -1051,7 +1057,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
       const preHydrateItems = feedRepository.getAllItems ? feedRepository.getAllItems() : [];
       const realCount = preHydrateItems.filter(item => !isStaticFallbackItem(item)).length;
-      const snapshotBudgetMs = realCount < 15 ? 1500 : 900;
+      const snapshotBudgetMs = realCount < 15 ? 2000 : 900;
 
       try {
         const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -1078,6 +1084,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const coordinator = new BackgroundCoordinator({
         getRepoItems: () => (feedRepository.getAllItems ? feedRepository.getAllItems() : []),
         getSeenIds: () => seenImpressionsService.getSeenIds(),
+        getExcludedNewsroomIds: () => new Set(renderedFeedIdsRef.current),
         hydrateReservoir: () => feedRepository.hydrateFromReservoir?.(currentSnapshotUrl),
         runLiveReplenishment: async ({ existingIds, seenIds }) => {
           const liveItems = await ContinuousLiveNewsService.refreshLiveFeeds(true);
@@ -1116,9 +1123,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         runAiNewsroom: async repoItems => {
           const creds = await loadAiCredentials();
           if (!hasAiConfiguration(creds)) return [];
+          const excludeIds = renderedFeedIdsRef.current;
           const batchRes = await runBackgroundEditorialNewsroomBatch(repoItems, {
             batchSize: 4,
-            credentials: creds
+            credentials: creds,
+            excludeIds
           });
           return batchRes.enrichedItems;
         },
@@ -1328,6 +1337,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     if (item && !foundInFeedRepo) {
       try {
         feedRepository.addItems?.([item], { operationType: 'background_sync', pinInserted: false });
+      } catch {
+        // Non-fatal
+      }
+    }
+    if (item) {
+      try {
+        RecursiveLearningEngine.recordAttentionEngagement(item);
       } catch {
         // Non-fatal
       }
@@ -2212,7 +2228,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activateCloudSync,
       applyPairingCode,
       getPairingBundle,
-      scheduleCloudSyncPush
+      scheduleCloudSyncPush,
+      registerRenderedFeedIds
     }),
     [
       isHydrated,
@@ -2314,7 +2331,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       activateCloudSync,
       applyPairingCode,
       getPairingBundle,
-      scheduleCloudSyncPush
+      scheduleCloudSyncPush,
+      registerRenderedFeedIds
     ]
   );
 

@@ -202,6 +202,122 @@ export function applyInitialViewportLock<T extends { id: string }>(
   };
 }
 
+export interface ImmutableSessionLockOptions {
+  preserveRenderedContent?: boolean;
+  dismissedIds?: ReadonlySet<string>;
+}
+
+export interface ImmutableSessionLockResult<T extends { id: string }> {
+  items: T[];
+  queuedArrivals: T[];
+}
+
+/**
+ * Immutable Session Feed Lock:
+ * Once cards are rendered in a session, keeps their order and editorial content
+ * strictly immutable across background re-ranks, late seenIds hydration, Cloud Sync,
+ * or AI newsroom updates — even at scrollOffsetY === 0.
+ */
+export function applyImmutableSessionLock<T extends {
+  id: string;
+  upvotesCount?: number;
+  cardTakeaways?: string[];
+  communityHighlights?: unknown[];
+}>(
+  sessionRendered: T[],
+  incomingItems: T[],
+  existingQueuedArrivals: T[] = [],
+  options: ImmutableSessionLockOptions = {}
+): ImmutableSessionLockResult<T> {
+  if (sessionRendered.length === 0) {
+    return {
+      items: incomingItems,
+      queuedArrivals: []
+    };
+  }
+
+  const preserveRenderedContent = options.preserveRenderedContent !== false;
+  const dismissedIds = options.dismissedIds;
+
+  const survivingRendered = dismissedIds
+    ? sessionRendered.filter(item => !dismissedIds.has(item.id))
+    : sessionRendered;
+
+  const renderedIdSet = new Set(survivingRendered.map(item => item.id));
+  const incomingMap = new Map(incomingItems.map(item => [item.id, item]));
+
+  let maxRenderedIdx = -1;
+  for (let i = 0; i < incomingItems.length; i++) {
+    if (renderedIdSet.has(incomingItems[i].id)) {
+      maxRenderedIdx = i;
+    }
+  }
+
+  const lockedItems: T[] = survivingRendered.map(renderedItem => {
+    const incoming = incomingMap.get(renderedItem.id);
+    if (!incoming) {
+      return renderedItem;
+    }
+    if (!preserveRenderedContent) {
+      return incoming;
+    }
+
+    const nextUpvotes = incoming.upvotesCount;
+    const upvotesChanged = nextUpvotes !== undefined && nextUpvotes !== renderedItem.upvotesCount;
+
+    const prevTakeawaysEmpty = !renderedItem.cardTakeaways || renderedItem.cardTakeaways.length === 0;
+    const incomingTakeawaysPopulated = Array.isArray(incoming.cardTakeaways) && incoming.cardTakeaways.length > 0;
+    const takeawaysUpdated = prevTakeawaysEmpty && incomingTakeawaysPopulated;
+
+    const prevHighlightsEmpty = !renderedItem.communityHighlights || renderedItem.communityHighlights.length === 0;
+    const incomingHighlightsPopulated = Array.isArray(incoming.communityHighlights) && incoming.communityHighlights.length > 0;
+    const highlightsUpdated = prevHighlightsEmpty && incomingHighlightsPopulated;
+
+    if (!upvotesChanged && !takeawaysUpdated && !highlightsUpdated) {
+      return renderedItem;
+    }
+
+    return {
+      ...renderedItem,
+      ...(upvotesChanged ? { upvotesCount: nextUpvotes } : {}),
+      ...(takeawaysUpdated ? { cardTakeaways: incoming.cardTakeaways } : {}),
+      ...(highlightsUpdated ? { communityHighlights: incoming.communityHighlights } : {})
+    };
+  });
+
+  const tailAppends: T[] = [];
+  const topArrivals: T[] = [];
+  for (let i = 0; i < incomingItems.length; i++) {
+    const candidate = incomingItems[i];
+    if (dismissedIds?.has(candidate.id) || renderedIdSet.has(candidate.id)) {
+      continue;
+    }
+    if (maxRenderedIdx >= 0 && i > maxRenderedIdx) {
+      tailAppends.push(candidate);
+    } else {
+      topArrivals.push(candidate);
+    }
+  }
+
+  const queuedMap = new Map<string, T>();
+  for (const existing of existingQueuedArrivals) {
+    if (dismissedIds?.has(existing.id) || renderedIdSet.has(existing.id)) continue;
+    if (!queuedMap.has(existing.id)) {
+      queuedMap.set(existing.id, existing);
+    }
+  }
+  for (const arrival of topArrivals) {
+    if (!queuedMap.has(arrival.id)) {
+      queuedMap.set(arrival.id, arrival);
+    }
+  }
+
+  return {
+    items: tailAppends.length > 0 ? [...lockedItems, ...tailAppends] : lockedItems,
+    queuedArrivals: Array.from(queuedMap.values())
+  };
+}
+
 export interface ArrivalsBannerState {
   isVisible: boolean;
   anchorScrollY: number | null;
