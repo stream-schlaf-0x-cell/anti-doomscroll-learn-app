@@ -30,9 +30,16 @@ export interface LearningTelemetryEvent {
   reason: string;
 }
 
+export interface DomainAttentionStat {
+  seen: number;
+  engaged: number;
+  updatedAt: string;
+}
+
 export interface LearningEngineState {
   events: LearningTelemetryEvent[];
   domainTrustScores: Record<string, number>; // Domain -> trust multiplier (e.g. 1.25)
+  domainAttentionStats?: Record<string, DomainAttentionStat>; // Domain -> passive impression vs engagement tracking
   processedInteractions: Record<string, string>; // Legacy compatibility: itemId -> last eventType
   appliedInteractions: Record<string, boolean>; // Composite idempotency key: `${itemId}:${eventType}` -> true
   totalLearningCycles: number;
@@ -198,7 +205,9 @@ export function normalizeDomainTrustKey(raw: string): string {
     .trim();
 }
 
-function extractNormalizedDomain(item: FeedItem): string {
+function extractNormalizedDomain(
+  item: Pick<FeedItem, 'sourceDomain' | 'canonicalUrl' | 'sourceReferences'>
+): string {
   const direct = normalizeDomainTrustKey(item.sourceDomain || '');
   if (direct) return direct;
   const rawUrl = item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '';
@@ -211,12 +220,18 @@ export class RecursiveLearningEngine {
   private static DAMPENING_FACTOR = 0.85; // Bounded dampening to prevent abrupt swings
   private static MIN_WEIGHT = 0.10;
   private static MAX_WEIGHT = 0.98;
+  private static ATTENTION_SAVE_DEBOUNCE_MS = 2000;
   private static cachedState: LearningEngineState | null = null;
+  private static hasHydratedFromStorage = false;
+  private static seenItemIds = new Set<string>();
+  private static engagedItemIds = new Set<string>();
+  private static attentionSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   private static createDefaultState(): LearningEngineState {
     return {
       events: [],
       domainTrustScores: { ...DEFAULT_DOMAIN_TRUST_SCORES },
+      domainAttentionStats: {},
       processedInteractions: {},
       appliedInteractions: {},
       totalLearningCycles: 0,
@@ -224,13 +239,152 @@ export class RecursiveLearningEngine {
     };
   }
 
+  private static ensureCachedState(): LearningEngineState {
+    if (!this.cachedState) {
+      this.cachedState = this.createDefaultState();
+    }
+    if (!this.cachedState.domainAttentionStats) {
+      this.cachedState.domainAttentionStats = {};
+    }
+    return this.cachedState;
+  }
+
+  private static scheduleAttentionSave(): void {
+    if (this.attentionSaveTimer) {
+      clearTimeout(this.attentionSaveTimer);
+    }
+    this.attentionSaveTimer = setTimeout(() => {
+      this.attentionSaveTimer = null;
+      void this.persistCachedAttentionStats();
+    }, this.ATTENTION_SAVE_DEBOUNCE_MS);
+    if (typeof (this.attentionSaveTimer as { unref?: () => void }).unref === 'function') {
+      (this.attentionSaveTimer as { unref: () => void }).unref();
+    }
+  }
+
+  private static async persistCachedAttentionStats(): Promise<void> {
+    try {
+      const currentStats = { ...(this.cachedState?.domainAttentionStats || {}) };
+      if (!this.hasHydratedFromStorage) {
+        const loaded = await this.getEngineState();
+        const mergedStats: Record<string, DomainAttentionStat> = {
+          ...(loaded.domainAttentionStats || {})
+        };
+        for (const [domain, stat] of Object.entries(currentStats)) {
+          const prev = mergedStats[domain];
+          mergedStats[domain] = prev
+            ? {
+                seen: prev.seen + stat.seen,
+                engaged: prev.engaged + stat.engaged,
+                updatedAt: stat.updatedAt
+              }
+            : stat;
+        }
+        loaded.domainAttentionStats = mergedStats;
+        this.cachedState = loaded;
+      }
+      if (this.cachedState) {
+        await appStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.cachedState));
+      }
+    } catch {
+      // Non-fatal background persistence error
+    }
+  }
+
+  /**
+   * Records passive feed impressions for items (deduplicated per session by item.id)
+   * without blocking the UI thread. Persists via a 2000ms debounced background write.
+   */
+  public static recordPassiveImpressions(
+    items: Pick<FeedItem, 'id' | 'sourceDomain' | 'canonicalUrl' | 'sourceReferences'>[]
+  ): void {
+    if (!Array.isArray(items) || items.length === 0) return;
+    const state = this.ensureCachedState();
+    const statsMap = state.domainAttentionStats!;
+    const nowIso = new Date().toISOString();
+    let changed = false;
+
+    for (const item of items) {
+      if (!item?.id || this.seenItemIds.has(item.id)) continue;
+      this.seenItemIds.add(item.id);
+      const domain = extractNormalizedDomain(item);
+      if (!domain) continue;
+      const existing = statsMap[domain];
+      statsMap[domain] = {
+        seen: (existing?.seen ?? 0) + 1,
+        engaged: existing?.engaged ?? 0,
+        updatedAt: nowIso
+      };
+      changed = true;
+    }
+
+    if (changed) {
+      this.scheduleAttentionSave();
+    }
+  }
+
+  /**
+   * Records genuine attention engagement (opening/reading/voting/saving) for an item,
+   * deduplicated per session by item.id, and schedules a 2000ms debounced save.
+   */
+  public static recordAttentionEngagement(
+    item: Pick<FeedItem, 'id' | 'sourceDomain' | 'canonicalUrl' | 'sourceReferences'>
+  ): void {
+    if (!item?.id || this.engagedItemIds.has(item.id)) return;
+    this.engagedItemIds.add(item.id);
+
+    const domain = extractNormalizedDomain(item);
+    if (!domain) return;
+
+    const state = this.ensureCachedState();
+    const statsMap = state.domainAttentionStats!;
+    const existing = statsMap[domain];
+    statsMap[domain] = {
+      seen: existing?.seen ?? 0,
+      engaged: (existing?.engaged ?? 0) + 1,
+      updatedAt: new Date().toISOString()
+    };
+    this.scheduleAttentionSave();
+  }
+
+  /**
+   * Pure synchronous lookup returning a bounded score adjustment in [-0.14, +0.14]
+   * based on skip-aware domain attention rate (active only once seen >= 5).
+   */
+  public static getCachedAttentionAdjustment(
+    item: Pick<FeedItem, 'sourceDomain' | 'canonicalUrl' | 'sourceReferences'>
+  ): number {
+    const statsMap = this.cachedState?.domainAttentionStats;
+    if (!statsMap) return 0;
+    const domain = extractNormalizedDomain(item);
+    if (!domain) return 0;
+    const stats = statsMap[domain];
+    if (!stats || stats.seen < 5) return 0;
+
+    const rate = stats.engaged / stats.seen;
+    if (rate >= 0.35) {
+      return Math.min(0.14, (rate - 0.25) * 0.35);
+    }
+    if (rate <= 0.08) {
+      return -Math.min(0.14, (stats.seen - 4) * 0.025);
+    }
+    return 0;
+  }
+
   public static getCachedDomainTrustScores(): Record<string, number> {
     return this.cachedState?.domainTrustScores ?? { ...DEFAULT_DOMAIN_TRUST_SCORES };
   }
 
   public static async resetState(): Promise<void> {
+    if (this.attentionSaveTimer) {
+      clearTimeout(this.attentionSaveTimer);
+      this.attentionSaveTimer = null;
+    }
+    this.seenItemIds.clear();
+    this.engagedItemIds.clear();
     const fresh = this.createDefaultState();
     this.cachedState = fresh;
+    this.hasHydratedFromStorage = true;
     await appStorage.setItem(this.STORAGE_KEY, JSON.stringify(fresh));
   }
 
@@ -267,6 +421,10 @@ export class RecursiveLearningEngine {
           parsed.domainTrustScores && typeof parsed.domainTrustScores === 'object'
             ? parsed.domainTrustScores
             : { ...DEFAULT_DOMAIN_TRUST_SCORES },
+        domainAttentionStats:
+          parsed.domainAttentionStats && typeof parsed.domainAttentionStats === 'object'
+            ? parsed.domainAttentionStats
+            : {},
         processedInteractions: parsed.processedInteractions || {},
         appliedInteractions: parsed.appliedInteractions || {},
         totalLearningCycles: typeof parsed.totalLearningCycles === 'number' ? parsed.totalLearningCycles : 0,
@@ -280,10 +438,12 @@ export class RecursiveLearningEngine {
         }
       }
       this.cachedState = state;
+      this.hasHydratedFromStorage = true;
       return state;
     } catch {
       const defaults = this.createDefaultState();
       this.cachedState = defaults;
+      this.hasHydratedFromStorage = true;
       return defaults;
     }
   }

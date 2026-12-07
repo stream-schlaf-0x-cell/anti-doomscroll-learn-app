@@ -60,6 +60,7 @@ export interface EnrichedItemData {
   primaryTopic: TopicTag;
   topics: TopicTag[];
   didacticTransfer: string;
+  cardTakeaways?: string[];
   modelUsed?: string;
 }
 
@@ -125,6 +126,9 @@ const BatchDecisionSchema = z.object({
     Array.isArray(arr) ? arr.map(t => normalizeAiTopicTag(t)).slice(0, 3) : []
   ),
   didacticTransfer: z.string().max(4000).nullable().optional().transform(v => v ?? ''),
+  cardTakeaways: z.array(z.string().max(300)).max(4).nullable().optional().transform(arr =>
+    Array.isArray(arr) ? arr : undefined
+  ),
   modelUsed: z.string().max(120).optional()
 });
 
@@ -1732,6 +1736,7 @@ export class BatchEditionEnricher {
     const hasRealCounter = counterText.split(/\s+/).filter(Boolean).length >= 12;
     const transferText = decision.didacticTransfer?.trim() || '';
     const challengeText = decision.challengePrompt?.trim() || '';
+    const cleanedTakeaways = cleanCandidateTakeaways(decision.cardTakeaways, original.title);
     const modelTag = decision.modelUsed?.trim();
     const updatedProvenance = modelTag
       ? (original.provenanceSummary?.includes(modelTag)
@@ -1765,6 +1770,7 @@ export class BatchEditionEnricher {
         : {}),
       didacticTransfer: transferText || original.didacticTransfer,
       didacticSeed: transferText || original.didacticSeed,
+      ...(cleanedTakeaways.length >= 2 ? { cardTakeaways: cleanedTakeaways } : {}),
       curationScore: decision.curationScore,
       aiAssisted: true,
       enrichmentTier: 'ai',
@@ -2580,13 +2586,427 @@ export interface EditorialNewsroomBatchResult {
   modelUsed?: string;
 }
 
+const TAKEAWAY_EMOJI_REGEX = /[\p{Extended_Pictographic}\uFE0F\u200D\u20E3]/gu;
+
+const TAKEAWAY_STOPWORDS = new Set([
+  'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einer', 'eines', 'einem', 'einen',
+  'und', 'oder', 'aber', 'für', 'mit', 'auf', 'von', 'vom', 'aus', 'bei', 'nach', 'über', 'vor',
+  'zum', 'zur', 'wie', 'ist', 'sind', 'war', 'waren', 'wird', 'werden', 'wurde', 'hat', 'haben',
+  'nicht', 'auch', 'sich', 'als', 'dass', 'wenn', 'durch', 'im', 'in', 'an', 'am', 'zu', 'um',
+  'es', 'er', 'sie', 'wir', 'ihr', 'man', 'noch', 'nur', 'mehr', 'kann', 'können', 'sehr',
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'are', 'was', 'were', 'has', 'have',
+  'had', 'not', 'into', 'about', 'how', 'why', 'what', 'when', 'can', 'will', 'more', 'its',
+  'but', 'out', 'all', 'use', 'using', 'via', 'new', 'neue', 'neuer', 'neues'
+]);
+
+const TAKEAWAY_BOILERPLATE_START_REGEX =
+  /^(?:in\s+diesem\s+(?:beitrag|artikel|essay|text|video|papier)|in\s+dieser\s+(?:analyse|studie|untersuchung|doku|übersicht)|(?:der|dieser)\s+(?:artikel|beitrag|text|bericht)\b|(?:die|diese)\s+(?:analyse|studie|untersuchung)\b|auf\s+[^\n.!?]{2,60}?\s+(?:untersucht|dokumentiert|beleuchtet|beschreibt|analysiert|zeigt)\b|unter\s+der\s+überschrift\b|originalbeitrag\b|diskutiert\s+auf\s+hacker\s+news\b|in\s+der\s+zugehörigen\s+hacker-?news-?runde\b|die\s+internationale\s+fachdebatte\s+auf\s+hacker\s+news\b|mit\s+\d+\s+empfehlungen\b|in\s+this\s+(?:article|post|paper|essay)\b|this\s+(?:article|post|paper|essay)\b|(?:abstract|summary|zusammenfassung)\s*:|tauchen\s+wir\b|in\s+einer\s+(?:zunehmend\s+)?(?:\w+\s+)?welt\b|zusammenfassend\s+lässt\s+sich\b)/i;
+
+const TAKEAWAY_COUNTER_ARGUMENT_REGEX =
+  /^(?:einwand|einwände|gegenargumente?|gegenposition(?:en)?|kritische\s+perspektive|blinder\s+fleck|kritik(?:punkt)?)\s*[:\-–]|(?:\b(?:ein\s+zentraler\s+einwand|kritiker\s+wenden\s+ein|dagegen\s+spricht|dem\s+steht\s+als\s+einwand\s+entgegen|gegenargument\s+lautet|als\s+blinder\s+fleck\s+gilt|gegenposition\s+dazu)\b)/i;
+
+const TAKEAWAY_FACT_NUMBER_REGEX =
+  /\b\d+(?:[.,]\d+)?\s*(?:%|prozent|percent|ms|sekunden|sec|min|stunden|tage|wochen|monate|jahre|gb|tb|mb|kb|ghz|mhz|mw|gw|kw|km|m|mio|mrd|millionen|milliarden|x|fach|mal|fps|hz|nm|k|tokens?|parameters?)\b|\b(?:19|20)\d{2}\b|\b\d+(?:[.,]\d+)?\b/i;
+
+const TAKEAWAY_ENTITY_OR_BENCHMARK_REGEX =
+  /\b(?:claude|gpt-?\d*(?:\.\d+)?|gemini|llama|qwen|deepseek|mistral|openai|anthropic|deepmind|meta|apple|nvidia|google|microsoft|arxiv|stanford|mit|eth|max-planck|dresden|sachsen|eu|bundesverfassungsgericht|kmk|mmlu|gpqa|swe-bench|humaneval|aime|arc-agi|benchmark|latenz|latency|throughput|genauigkeit|accuracy|parameter|weights|gewichte|kontextfenster|context\s+window|flops|tpu|gpu|mlx|fp8|fp4|int4|rag|rlhf|grpo|moe|kv-cache|transformer|open\s+weights)\b/i;
+
+const TAKEAWAY_CAUSAL_COMPARATIVE_REGEX =
+  /\b(?:weil|dadurch|deshalb|folglich|zeigt|belegt|weist\s+nach|misst|ergibt|führt\s+zu|statt|anstatt|während|erstmals|jedoch|allerdings|demgegenüber|im\s+vergleich|gegenüber|reduziert|steigert|verdoppelt|halbiert|beschleunigt|senkt|verringert|erhöht|übertrifft|because|thereby|shows|demonstrates|reduces|increases|instead|whereas|while|however|outperforms|for\s+the\s+first\s+time)\b/i;
+
+function stripTakeawayEmojis(text: string): string {
+  return (text || '')
+    .replace(TAKEAWAY_EMOJI_REGEX, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+function stripCounterArgumentSections(text: string): string {
+  return (text || '').replace(
+    /(?:^|\n)#{1,4}\s*(?:kritische\s+perspektive|einw[äa]nde|gegenargumente?|gegenposition|blinder\s+fleck|critical\s+perspective|counter-?arguments?)[^\n]*\n[\s\S]*?(?=\n#{1,4}\s+|$)/gi,
+    '\n'
+  );
+}
+
+function cleanTextForTakeawayExtraction(raw: string, title?: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  let text = stripCounterArgumentSections(raw);
+  text = stripSyntheticFillerSentences(stripPublisherBoilerplate(text, title));
+  text = text
+    .replace(/^#{1,6}\s+.*$/gm, '')
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/g, '')
+    .replace(/^>\s*/gm, '')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/\u00a0/g, ' ');
+  return stripTakeawayEmojis(text);
+}
+
+function splitIntoCleanSentences(text: string): string[] {
+  if (!text) return [];
+  const DOT = '\u0001';
+  const protectedText = text
+    .replace(/(\d)\.(\d)/g, `$1${DOT}$2`)
+    .replace(/\b(Dr|Prof|Mr|Ms|Mrs|St|ca|bzw|vgl|Nr|Abs|Art|Mio|Mrd|vs|etc|fig|al)\./gi, `$1${DOT}`)
+    .replace(/\b(z)\.\s*(B)\./gi, `$1${DOT} $2${DOT}`)
+    .replace(/\b(u)\.\s*(a)\./gi, `$1${DOT} $2${DOT}`)
+    .replace(/\b(d)\.\s*(h)\./gi, `$1${DOT} $2${DOT}`)
+    .replace(/\b(e)\.\s*(g)\./gi, `$1${DOT} $2${DOT}`)
+    .replace(/\b(i)\.\s*(e)\./gi, `$1${DOT} $2${DOT}`)
+    .replace(
+      /\b(\d{1,2})\.\s+(Januar|Februar|März|April|Mai|Juni|Juli|August|September|Oktober|November|Dezember|Jahrhundert)\b/gi,
+      `$1${DOT} $2`
+    );
+
+  const sentences: string[] = [];
+  for (const para of protectedText.split(/\n+/)) {
+    const trimmedPara = para.trim();
+    if (!trimmedPara) continue;
+    const parts = trimmedPara.split(/(?<=[.!?])\s+(?=[A-ZÄÖÜ„"'(0-9])/u);
+    for (const part of parts) {
+      const restored = part.split(DOT).join('.').replace(/\s+/g, ' ').trim();
+      if (restored) {
+        sentences.push(restored);
+      }
+    }
+  }
+  return sentences;
+}
+
+function tokenizeContentWords(text: string): Set<string> {
+  const tokens = (text || '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/\s+/)
+    .map(w => w.trim())
+    .filter(w => w.length >= 3 && !TAKEAWAY_STOPWORDS.has(w));
+  return new Set(tokens);
+}
+
+function computeContentWordOverlap(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let shared = 0;
+  for (const token of a) {
+    if (b.has(token)) shared++;
+  }
+  const denom = a.size < 3 ? b.size : Math.min(a.size, b.size);
+  return denom > 0 ? shared / denom : 0;
+}
+
+function normalizeForComparison(text: string): string {
+  return (text || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function cleanSingleTakeawayLine(raw: string): string {
+  return stripTakeawayEmojis(
+    (raw || '')
+      .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/\*\*|__|~~|`/g, '')
+      .replace(/^[\s\-•*·▪▸→]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+  );
+}
+
+function cleanCandidateTakeaways(
+  rawPoints: unknown,
+  title: string,
+  openingFeedSentence?: string,
+  maxWords = 28
+): string[] {
+  if (!Array.isArray(rawPoints)) return [];
+  const titleTokens = tokenizeContentWords(title);
+  const normTitle = normalizeForComparison(title);
+  const openTokens = openingFeedSentence ? tokenizeContentWords(openingFeedSentence) : new Set<string>();
+  const normOpen = openingFeedSentence ? normalizeForComparison(openingFeedSentence) : '';
+
+  const accepted: string[] = [];
+  const acceptedTokenSets: Set<string>[] = [];
+
+  for (const raw of rawPoints) {
+    if (typeof raw !== 'string') continue;
+    const cleaned = cleanSingleTakeawayLine(raw);
+    if (cleaned.length < 15 || cleaned.length > 280) continue;
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    if (words.length < 4 || words.length > maxWords) continue;
+    if (TAKEAWAY_BOILERPLATE_START_REGEX.test(cleaned)) continue;
+    if (TAKEAWAY_COUNTER_ARGUMENT_REGEX.test(cleaned)) continue;
+
+    const normCand = normalizeForComparison(cleaned);
+    if (normTitle && (normCand === normTitle || normCand.startsWith(normTitle))) continue;
+    const candTokens = tokenizeContentWords(cleaned);
+    if (computeContentWordOverlap(titleTokens, candTokens) > 0.55) continue;
+
+    if (normOpen && (normCand === normOpen || computeContentWordOverlap(openTokens, candTokens) > 0.75)) {
+      continue;
+    }
+
+    const duplicatesExisting = acceptedTokenSets.some(
+      prevTokens => computeContentWordOverlap(prevTokens, candTokens) > 0.55
+    );
+    if (duplicatesExisting) continue;
+
+    accepted.push(cleaned);
+    acceptedTokenSets.push(candTokens);
+    if (accepted.length >= 3) break;
+  }
+
+  return accepted;
+}
+
+function scoreSentenceInformationDensity(sentence: string): { score: number; hasFactualSignal: boolean } {
+  let factualScore = 0;
+  if (TAKEAWAY_FACT_NUMBER_REGEX.test(sentence)) {
+    const numberMatches = sentence.match(/\b\d+(?:[.,]\d+)?\s*(?:%|prozent|percent|ms|gb|tb|mb|ghz|mw|gw|kw|mio|mrd|x|fach|fps|hz|nm)?\b/gi) || [];
+    factualScore += numberMatches.length >= 2 ? 3.2 : 2.2;
+  }
+  if (TAKEAWAY_ENTITY_OR_BENCHMARK_REGEX.test(sentence)) {
+    factualScore += 2.2;
+  } else {
+    // Mid-sentence capitalized proper nouns / acronyms (excluding sentence start)
+    const innerEntities = sentence.slice(1).match(/\b(?:[A-Z]{2,}[0-9.-]*|[A-ZÄÖÜ][a-zäöüß]{2,}(?:-[A-ZÄÖÜ][a-zäöüß]+)+)\b/g);
+    if (innerEntities && innerEntities.length > 0) {
+      factualScore += 1.0;
+    }
+  }
+  const causalMatches = sentence.match(new RegExp(TAKEAWAY_CAUSAL_COMPARATIVE_REGEX.source, 'gi')) || [];
+  if (causalMatches.length > 0) {
+    factualScore += causalMatches.length >= 2 ? 2.8 : 2.0;
+  }
+
+  const len = sentence.length;
+  const lengthScore = len >= 55 && len <= 220 ? 2.0 : len >= 40 && len <= 260 ? 0.5 : -1.5;
+
+  return {
+    score: factualScore + lengthScore,
+    hasFactualSignal: factualScore > 0
+  };
+}
+
 /**
- * Enriches up to `batchSize` (default 4) un-enriched feed items in a single structured Gemini call.
+ * Cleans and filters candidate card takeaways (strips emojis/markdown, rejects title repetition,
+ * boilerplate intros, and counter-arguments/Einwände, capped at 3 concise points).
+ */
+export function sanitizeCardTakeaways(rawPoints: unknown, title: string): string[] {
+  return cleanCandidateTakeaways(rawPoints, title);
+}
+
+/**
+ * Extracts 2–3 concrete, non-obvious, strictly source-grounded takeaway sentences from a FeedItem.
+ * Returns pre-populated `cardTakeaways` (cleaned) when >= 2 valid entries exist, otherwise scores
+ * candidate sentences by factual density while rejecting title repetition, opening feedText sentences,
+ * boilerplate intros, counter-arguments/Einwände, and emojis. Never pads or repeats the title.
+ */
+export function extractGroundedTakeaways(item: FeedItem): string[] {
+  if (!item || typeof item !== 'object') return [];
+
+  if (Array.isArray(item.cardTakeaways) && item.cardTakeaways.length >= 2) {
+    const prePopulated = cleanCandidateTakeaways(item.cardTakeaways, item.title || '');
+    if (prePopulated.length >= 2) {
+      return prePopulated.slice(0, 3);
+    }
+  }
+
+  const rawSource = item.articleBody || item.body || item.feedText || '';
+  const cleanedSource = cleanTextForTakeawayExtraction(rawSource, item.title);
+  if (!cleanedSource || cleanedSource.length < 40) return [];
+
+  const cleanedFeedLead = cleanTextForTakeawayExtraction(item.feedText || '', item.title);
+  const openingFeedSentence = splitIntoCleanSentences(cleanedFeedLead)[0] || '';
+  const openTokens = tokenizeContentWords(openingFeedSentence);
+  const normOpen = normalizeForComparison(openingFeedSentence);
+
+  const titleTokens = tokenizeContentWords(item.title || '');
+  const normTitle = normalizeForComparison(item.title || '');
+
+  const candidates = splitIntoCleanSentences(cleanedSource);
+  const scored: { sentence: string; score: number; tokens: Set<string>; index: number }[] = [];
+
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const rawSentence = candidates[idx];
+    const sentence = cleanSingleTakeawayLine(rawSentence);
+    if (sentence.length < 40 || sentence.length > 300) continue;
+    if (/\.\.\.$|…$/.test(sentence) && sentence.length < 70) continue;
+    if (TAKEAWAY_BOILERPLATE_START_REGEX.test(sentence)) continue;
+    if (TAKEAWAY_COUNTER_ARGUMENT_REGEX.test(sentence)) continue;
+
+    const normSentence = normalizeForComparison(sentence);
+    if (normTitle && (normSentence === normTitle || normSentence.startsWith(normTitle))) continue;
+    const sentTokens = tokenizeContentWords(sentence);
+    if (computeContentWordOverlap(titleTokens, sentTokens) > 0.55) continue;
+
+    if (
+      normOpen &&
+      (normSentence === normOpen ||
+        (openTokens.size >= 3 && computeContentWordOverlap(openTokens, sentTokens) > 0.75))
+    ) {
+      continue;
+    }
+
+    const { score, hasFactualSignal } = scoreSentenceInformationDensity(sentence);
+    if (!hasFactualSignal || score < 2.0) continue;
+
+    scored.push({ sentence, score, tokens: sentTokens, index: idx });
+  }
+
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+
+  const selected: string[] = [];
+  const selectedTokens: Set<string>[] = [];
+  for (const cand of scored) {
+    const overlapsSelected = selectedTokens.some(
+      prev => computeContentWordOverlap(prev, cand.tokens) > 0.55
+    );
+    if (overlapsSelected) continue;
+    selected.push(cand.sentence);
+    selectedTokens.push(cand.tokens);
+    if (selected.length >= 3) break;
+  }
+
+  return selected.length >= 2 ? selected : [];
+}
+
+export interface ReliableCardTakeawaysResult {
+  points: string[];
+  source: 'cached' | 'ai' | 'extractive' | 'insufficient';
+  notice?: string;
+}
+
+const INSUFFICIENT_TAKEAWAYS_NOTICE =
+  'Für diesen Beitrag liegt nur eine kurze Vorschau vor — öffne den Artikel für mehr Tiefe.';
+
+/**
+ * Produces 2–3 concrete, reliable, non-obvious German card takeaways ("Auf einen Blick")
+ * grounded strictly in the article's source text and optional community highlights.
+ * Never emits counter-arguments/Einwände, title repetitions, boilerplate, or emojis.
+ */
+export async function generateReliableCardTakeaways(
+  item: FeedItem,
+  credentials?: AiCredentials
+): Promise<ReliableCardTakeawaysResult> {
+  if (Array.isArray(item.cardTakeaways) && item.cardTakeaways.length >= 2) {
+    const prePopulated = cleanCandidateTakeaways(item.cardTakeaways, item.title || '');
+    if (prePopulated.length >= 2) {
+      return { points: prePopulated.slice(0, 3), source: 'cached' };
+    }
+  }
+
+  const cacheKey = `takeaways:${item.id}:${item.contentHash || ''}`;
+  try {
+    const cached = await defaultReaderAiCache.get(cacheKey, 'v1');
+    if (cached && Array.isArray(cached.points)) {
+      const cleanedCached = cleanCandidateTakeaways(cached.points, item.title || '');
+      if (cleanedCached.length >= 2) {
+        return { points: cleanedCached.slice(0, 3), source: 'cached' };
+      }
+      if (cached.insufficient === true) {
+        const extractive = extractGroundedTakeaways(item);
+        return extractive.length >= 2
+          ? { points: extractive, source: 'extractive' }
+          : { points: [], source: 'insufficient', notice: INSUFFICIENT_TAKEAWAYS_NOTICE };
+      }
+    }
+  } catch {
+    // Non-fatal cache lookup miss
+  }
+
+  let creds = credentials;
+  if (!creds) {
+    try {
+      creds = await loadAiCredentials();
+    } catch {
+      creds = undefined;
+    }
+  }
+
+  const baseSource = cleanTextForTakeawayExtraction(
+    item.articleBody || item.body || item.feedText || '',
+    item.title
+  );
+  const highlightsText = (item.communityHighlights || [])
+    .map(h => stripTakeawayEmojis(h.excerpt || ''))
+    .filter(Boolean)
+    .join('\n');
+  const combinedSource = [baseSource, highlightsText].filter(Boolean).join('\n\n').trim();
+
+  if (creds && hasAiConfiguration(creds) && combinedSource.length >= 220) {
+    const systemInstruction = `Du bist faktentreuer Wissensredakteur bei ATMEN.
+Extrahiere 2 bis 3 konkrete, überraschende, strikt quellengebundene deutsche Fakten, Mechanismen oder Kennzahlen ("Auf einen Blick").
+STRIKTE REGELN:
+- Maximal 24 Wörter pro Punkt.
+- Jeder Punkt muss einen echten, nicht-trivialen Sachverhalt, Mechanismus oder Messwert aus dem Quelltext nennen.
+- STRIKT VERBOTEN: Überschrift/Titel wiederholen, Offensichtliches nennen, Floskeln wie „In diesem Beitrag…“ oder „Der Artikel untersucht…“, Gegenargumente oder Einwände („Einwand“, „Kritiker wenden ein“, „Blinder Fleck“), externe Spekulation sowie Emojis.
+- Wenn der Quelltext nicht genügend konkrete Substanz für mindestens 2 eigenständige Fakten enthält, antworte mit { "points": [] }.
+
+Antworte AUSSCHLIESSLICH als valides JSON:
+{ "points": ["...", "..."] }`;
+
+    const prompt = `Titel: ${item.title}\nQuelle: ${
+      item.sourceReferences?.[0]?.publisher || item.sourceDomain || 'Fachquelle'
+    }\nQuelltext:\n${combinedSource.slice(0, 2600)}`;
+
+    try {
+      const aiRes = await callAiModel(prompt, {
+        systemInstruction,
+        jsonMode: true,
+        temperature: 0.2,
+        maxTokens: 450,
+        timeoutMs: 18_000,
+        credentials: creds,
+        itemId: `takeaways-${item.id}`
+      });
+
+      const parsed = extractJsonFromAiResponse<unknown>(aiRes.text);
+      const rawPoints =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as { points?: unknown }).points
+          : Array.isArray(parsed)
+          ? parsed
+          : [];
+
+      const cleanedAiPoints = cleanCandidateTakeaways(rawPoints, item.title || '', undefined, 26);
+      if (cleanedAiPoints.length >= 2) {
+        try {
+          await defaultReaderAiCache.set(cacheKey, 'v1', { points: cleanedAiPoints });
+        } catch {
+          // Non-fatal cache write failure
+        }
+        return { points: cleanedAiPoints.slice(0, 3), source: 'ai' };
+      }
+
+      if (Array.isArray(rawPoints) && rawPoints.length === 0) {
+        try {
+          await defaultReaderAiCache.set(cacheKey, 'v1', { points: [], insufficient: true });
+        } catch {
+          // Ignore cache write errors
+        }
+      }
+    } catch {
+      // Fall back gracefully to deterministic extractive takeaways
+    }
+  }
+
+  const extractive = extractGroundedTakeaways(item);
+  if (extractive.length >= 2) {
+    return { points: extractive, source: 'extractive' };
+  }
+
+  return {
+    points: [],
+    source: 'insufficient',
+    notice: INSUFFICIENT_TAKEAWAYS_NOTICE
+  };
+}
+
+/**
+ * Enriches up to `batchSize` (default 3) un-enriched feed items in a single structured Gemini call.
  * Synthesizes:
  * - `feedText`: 4–6 sentences of concrete, standalone German editorial summary (zero meta-phrases).
  * - `body`: 3–5 paragraphs of structured Markdown deep-dive analysis.
  * - `keyInsight`: 1–2 sentence core insight.
  * - `quiz`: 4-option multiple-choice comprehension question.
+ * - `cardTakeaways`: optional 2–3 concrete, non-obvious German factual bullet points.
  * Marks enriched items with `aiAssisted: true` and `contentOrigin: 'enriched_ai'`.
  */
 export async function runBackgroundEditorialNewsroomBatch(
@@ -2594,6 +3014,7 @@ export async function runBackgroundEditorialNewsroomBatch(
   options: {
     batchSize?: number;
     credentials?: AiCredentials;
+    excludeIds?: ReadonlySet<string>;
   } = {}
 ): Promise<EditorialNewsroomBatchResult> {
   const batchSize = Math.max(1, Math.min(8, options.batchSize ?? 3));
@@ -2625,9 +3046,11 @@ export async function runBackgroundEditorialNewsroomBatch(
     };
   }
 
+  const excludeIds = options.excludeIds;
   const eligible = candidates
     .filter(
       item =>
+        !excludeIds?.has(item.id) &&
         !item.aiAssisted &&
         item.format !== 'meme' &&
         item.format !== 'art_showcase' &&
@@ -2662,6 +3085,7 @@ STRIKTE QUALITÄTSREGELN:
 3. "body": 3 bis 5 substanzielle Absätze im Markdown-Format (mit Zwischenüberschriften wie "### Kernaussage & Befund", "### Wissenschaftliche & gesellschaftliche Einordnung", "### Kritische Perspektive") für den Reader.
 4. "keyInsight": 1 bis 2 prägnante Sätze als Kernerkenntnis.
 5. "quiz": Eine konkrete Verständnisfrage zum Inhalt mit genau 4 Antwortoptionen ("options"), "correctIndex" (0-3) und "explanation".
+6. "cardTakeaways": Optional 2 bis 3 konkrete, nicht-triviale deutsche Stichpunkte (jeweils maximal 24 Wörter), strikt aus dem Quelltext belegt — KEINE Titelwiederholung, KEINE Floskeln, KEINE Einwände/Gegenargumente, KEINE Emojis.
 
 Eingabe-Artikel:
 ${JSON.stringify(promptItems, null, 2)}
@@ -2674,6 +3098,7 @@ Antworte ausschließlich als valides JSON-Objekt:
       "feedText": "4-6 substanzielle Sätze...",
       "body": "### Kernaussage & Befund\\n\\nAbsatz 1...\\n\\n### Einordnung & Hintergründe\\n\\nAbsatz 2...\\n\\n### Kritische Perspektive\\n\\nAbsatz 3...",
       "keyInsight": "Kernerkenntnis...",
+      "cardTakeaways": ["Konkreter Befund 1", "Konkrete Kennzahl oder Mechanismus 2"],
       "quiz": {
         "question": "Präzise Frage zum Artikel?",
         "options": ["Option A", "Option B", "Option C", "Option D"],
@@ -2732,6 +3157,7 @@ Antworte ausschließlich als valides JSON-Objekt:
       if (nextFeedText.length < 100 || nextBody.length < 180) continue;
 
       const nextKeyInsight = stripSyntheticFillerSentences(String(gen.keyInsight || original.keyInsight || '').trim());
+      const cleanedTakeaways = cleanCandidateTakeaways(gen.cardTakeaways, original.title);
       const rawQuizObj = gen.quiz && typeof gen.quiz === 'object' && !Array.isArray(gen.quiz)
         ? (gen.quiz as { question?: unknown; options?: unknown; correctIndex?: unknown; explanation?: unknown })
         : null;
@@ -2761,6 +3187,7 @@ Antworte ausschließlich als valides JSON-Objekt:
         body: nextBody,
         articleBody: nextBody,
         keyInsight: nextKeyInsight || original.keyInsight,
+        ...(cleanedTakeaways.length >= 2 ? { cardTakeaways: cleanedTakeaways } : {}),
         quiz: validQuiz,
         aiAssisted: true,
         enrichmentTier: 'ai',

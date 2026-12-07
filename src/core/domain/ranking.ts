@@ -499,7 +499,7 @@ export function scoreFeedItem(
   if (interaction?.voteScore === -1) feedbackAdjustment -= 0.40;
   feedbackAdjustment = Math.max(0, Math.min(1, feedbackAdjustment));
 
-  // 8. Passive Behavioral Signals ( deliberately lighter than explicit feedback )
+  // 8. Passive Behavioral & Skip-Aware Domain Attention Signals ( deliberately lighter than explicit feedback )
   let behavioralAdjustment = 0.5;
   const signals = profile.behavioralSignals;
   if (signals) {
@@ -509,7 +509,8 @@ export function scoreFeedItem(
       behavioralAdjustment -= 0.05; // Gently deprioritize already opened items
     }
   }
-  behavioralAdjustment = Math.max(0, Math.min(1, behavioralAdjustment));
+  const attentionAdjustment = RecursiveLearningEngine.getCachedAttentionAdjustment(item);
+  behavioralAdjustment = Math.max(0, Math.min(1, behavioralAdjustment + attentionAdjustment));
 
   // Weighted Composite Score (Daily freshness + organic feedback & similarity carry strong leverage)
   let rawScore =
@@ -521,7 +522,8 @@ export function scoreFeedItem(
     feedbackAdjustment * 0.22 +
     behavioralAdjustment * 0.04 +
     similarityDelta * 0.45 +
-    trustDelta * 0.35;
+    trustDelta * 0.35 +
+    attentionAdjustment;
 
   // Direct explicit interaction overrides on the item itself
   if (isMutedByTrust) {
@@ -580,6 +582,11 @@ export function scoreFeedItem(
     const pct = Math.round((learnedTrust - 1.0) * 100);
     const sign = pct > 0 ? '+' : '';
     whyFactors.push(`Gelerntes Quellen-Vertrauen: ${sign}${pct}%`);
+  }
+  if (Math.abs(attentionAdjustment) >= 0.02) {
+    const pct = Math.round(attentionAdjustment * 100);
+    const sign = pct > 0 ? '+' : '';
+    whyFactors.push(`Aufmerksamkeits-Resonanz: ${sign}${pct}%`);
   }
   if (manipulativeDampener > 0) {
     whyFactors.push(`Sensationalismus-Dämpfung (-${Math.round(manipulativeDampener * 100)}%)`);
@@ -3112,11 +3119,20 @@ export function computeUpvoteSimilarityBoost(
 }
 
 export interface FeedCardMemoComparableProps {
-  item: { id: string; upvotesCount?: number; feedText?: string; aiAssisted?: boolean };
+  item: {
+    id: string;
+    upvotesCount?: number;
+    feedText?: string;
+    aiAssisted?: boolean;
+    cardTakeaways?: string[];
+    communityHighlights?: unknown[];
+  };
   interaction?: ReadingInteraction;
   isDark?: boolean;
   palette?: string;
   enableSoundGrounding?: boolean;
+  enableQuickTakeaways?: boolean;
+  cardIndex?: number;
   isHero?: boolean;
   isEagerImage?: boolean;
   isFocused?: boolean;
@@ -3132,14 +3148,16 @@ export interface FeedCardMemoComparableProps {
 /**
  * Strict React.memo comparator for FeedCard.
  * Prevents sibling cards from re-rendering when a single card is upvoted, bookmarked, or scrolled past.
- * Intentionally ignores `isEagerImage` transitions on an already-mounted card so index shifts never trigger
- * unnecessary mid-scroll re-renders.
+ * Intentionally ignores `isEagerImage` and `cardIndex` transitions on an already-mounted card so index shifts
+ * never trigger unnecessary mid-scroll re-renders.
  */
 export function areFeedCardPropsEqual<T extends FeedCardMemoComparableProps>(prev: T, next: T): boolean {
   if (prev.item.id !== next.item.id) return false;
   if ((prev.item.upvotesCount ?? 0) !== (next.item.upvotesCount ?? 0)) return false;
   if ((prev.item.feedText?.length ?? 0) !== (next.item.feedText?.length ?? 0)) return false;
   if (Boolean(prev.item.aiAssisted) !== Boolean(next.item.aiAssisted)) return false;
+  if ((prev.item.cardTakeaways?.length ?? 0) !== (next.item.cardTakeaways?.length ?? 0)) return false;
+  if ((prev.item.communityHighlights?.length ?? 0) !== (next.item.communityHighlights?.length ?? 0)) return false;
   const prevVote = (prev.interaction as any)?.vote ?? prev.interaction?.voteScore ?? 0;
   const nextVote = (next.interaction as any)?.vote ?? next.interaction?.voteScore ?? 0;
   if (prevVote !== nextVote) return false;
@@ -3149,6 +3167,7 @@ export function areFeedCardPropsEqual<T extends FeedCardMemoComparableProps>(pre
   if (Boolean(prev.isDark) !== Boolean(next.isDark)) return false;
   if ((prev.palette ?? 'tidalglass') !== (next.palette ?? 'tidalglass')) return false;
   if (Boolean(prev.enableSoundGrounding ?? true) !== Boolean(next.enableSoundGrounding ?? true)) return false;
+  if (Boolean(prev.enableQuickTakeaways ?? true) !== Boolean(next.enableQuickTakeaways ?? true)) return false;
   if (prev.cardWidth !== next.cardWidth) return false;
   if (prev.viewportWidth !== next.viewportWidth) return false;
   if (

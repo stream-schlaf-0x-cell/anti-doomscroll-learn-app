@@ -7,7 +7,8 @@ import {
   isSupportedFeedLanguage,
   detectLanguage,
   IRRELEVANT_WETLAB_OR_NICHE_ACADEMIC_REGEX,
-  defaultBatchEditionEnricher
+  defaultBatchEditionEnricher,
+  sanitizeCardTakeaways
 } from '../enrichment/batchEnricher';
 import { upgradeImageResolutionUrl, isRejectedLowResOrLogoUrl } from '../utils/imageQuality';
 import { appStorage, AtemStorage } from '../data/storage';
@@ -665,9 +666,21 @@ export class OpenWebHarvester {
     }
   }
 
+  private static isFrontierAiReleaseTitle(title: string): boolean {
+    return /\b(openai|anthropic|claude|gpt-?[45o]|gemini|deepseek|qwen|llama|mistral|sonnet|opus|haiku|frontier\s+ai|open[- ]weights|system\s+card|reasoning\s+model|world\s+model|agentic|swe-bench|arc-agi|mlx|inference|quantiz)\b/i.test(
+      title || ''
+    );
+  }
+
+  private static isHighResonanceCommunityItem(item: FeedItem): boolean {
+    const pts = item.externalCommunityScore?.points ?? 0;
+    return pts >= 120 || this.isFrontierAiReleaseTitle(item.title || '') || item.flair === '🧭 Best of Web';
+  }
+
   /**
    * 3. Hacker News Algolia API Frontpage & Topic Search Discovery
    * Rotates across frontpage, recent high-signal stories, and intellectual topic queries,
+   * prioritizing high-resonance stories (points >= 120 or Frontier AI releases),
    * skipping already-known IDs/titles and enriching each story with substantive copy.
    */
   public static async harvestTechFrontpage(
@@ -693,7 +706,15 @@ export class OpenWebHarvester {
         throw new Error(`Hacker News Algolia responded with status ${response.status}`);
       }
       const data = await response.json();
-      const hits = Array.isArray(data?.hits) ? data.hits : [];
+      const rawHits = Array.isArray(data?.hits) ? data.hits : [];
+      const hits = [...rawHits].sort((a, b) => {
+        const ptsA = typeof a?.points === 'number' ? a.points : 0;
+        const ptsB = typeof b?.points === 'number' ? b.points : 0;
+        const prioA = (ptsA >= 120 ? 2 : 0) + (this.isFrontierAiReleaseTitle(String(a?.title || '')) ? 1 : 0);
+        const prioB = (ptsB >= 120 ? 2 : 0) + (this.isFrontierAiReleaseTitle(String(b?.title || '')) ? 1 : 0);
+        if (prioA !== prioB) return prioB - prioA;
+        return ptsB - ptsA;
+      });
       const items: FeedItem[] = [];
 
       for (const hit of hits) {
@@ -1929,7 +1950,16 @@ export class OpenWebHarvester {
       { label: 'Kultur, Literatur, Ästhetik, elektronische Musik & Klangsynthese', topic: 'sound_synthesis' as TopicTag }
     ];
     const cleanHint = options.topicHint?.replace(/^c\//i, '').replace(/[_-]+/g, ' ').trim();
-    const focus = cleanHint
+    const isAccelerationFocus =
+      /acceleration|ai[_\s-]*apple|frontier|\bai\b|\bki\b/i.test(options.topicHint || '') ||
+      (!cleanHint && groundedFocuses[options.cursor % groundedFocuses.length].topic === 'ai_apple');
+    const focus = isAccelerationFocus
+      ? {
+          label:
+            'Konkrete Frontier-AI-Durchbrüche der letzten 24–72 Stunden: neue Modell-Releases, Open Weights, belastbare Benchmarks (SWE-bench, GPQA, AIME, ARC-AGI), Agenten-Fähigkeiten sowie Inferenz- oder Hardware-Fortschritte (z. B. Apple Silicon / MLX) — strikt faktenbasiert ohne PR-Floskeln',
+          topic: 'ai_apple' as TopicTag
+        }
+      : cleanHint
       ? { label: `Tiefgründige aktuelle Fachartikel, Studien und Essays zum Themenfeld „${cleanHint}“`, topic: classifyTopicDeterministically(cleanHint, cleanHint, 'science_society') }
       : groundedFocuses[options.cursor % groundedFocuses.length];
 
@@ -1946,15 +1976,22 @@ export class OpenWebHarvester {
     ];
 
     const todayStr = new Date().toISOString().split('T')[0];
+    const accelerationCriteria = isAccelerationFocus
+      ? [
+          '- Fokus auf die letzten 24–72 Stunden: konkrete Modellversionen, Open-Weight-Releases, Benchmark-Werte, Agenten-Workflows oder Inferenz-/Hardware-Durchbrüche.',
+          '- Nenne präzise Zahlen, Architekturen oder Mechanismen statt Marketing-Versprechen oder Hype.'
+        ]
+      : [];
     const stage1Prompt = [
       `Heute ist der ${todayStr}. Führe eine Live-Websuche nach 6 aktuellen, substanziellen Artikeln, Essays oder Studien aus Qualitätsmedien rund um:`,
       `"${focus.label}".`,
       '',
       'Kriterien:',
-      '- Breite Quellenvielfalt (Wissenschaftsmagazine, überregionale Redaktionen, Fachblogs, Kultur, Philosophie, Bildung — nicht nur eine Quelle).',
-      '- Keine Shopping-Deals, Keine Sportgerüchte, Keine Social-Media-Einzeiler.',
+      ...accelerationCriteria,
+      '- Breite Quellenvielfalt (Wissenschaftsmagazine, überregionale Redaktionen, Fachblogs, Primärquellen, Philosophie, Bildung — nicht nur eine Quelle).',
+      '- Keine Shopping-Deals, Keine Sportgerüchte, Keine PR-Floskeln, Keine Social-Media-Einzeiler.',
       '- Antworte direkt als JSON-Array (oder Markdown-Codeblock ```json [...] ```) mit bis zu 6 Einträgen in folgendem Schema:',
-      `[{ "title": "Prägnante deutsche Überschrift", "subtitle": "Medium • Einordnung", "publisherName": "Herausgeber", "sourceUrl": "https://...", "feedText": "55-80 Wörter scharfe Essenz auf Deutsch", "articleBody": "140-220 Wörter Einordnung auf Deutsch", "keyInsight": "1 Kernsatz", "challengePrompt": "1 präzise Weiterdenkfrage", "primaryTopic": "${validTopics.join('|')}" }]`
+      `[{ "title": "Prägnante deutsche Überschrift", "subtitle": "Medium • Einordnung", "publisherName": "Herausgeber", "sourceUrl": "https://...", "feedText": "55-80 Wörter scharfe Essenz auf Deutsch", "articleBody": "140-220 Wörter Einordnung auf Deutsch", "keyInsight": "1 Kernsatz", "challengePrompt": "1 präzise Weiterdenkfrage", "cardTakeaways": ["2-3 konkrete, nicht-triviale deutsche Fakten/Kennzahlen ohne Titelwiederholung, ohne Einwände, ohne Emojis"], "primaryTopic": "${validTopics.join('|')}" }]`
     ].join('\n');
 
     try {
@@ -1996,7 +2033,7 @@ export class OpenWebHarvester {
           url: c.uri
         }));
 
-        const stage2Prompt = `Du hast folgende verifizierte Web-Recherche durchgeführt:\n${stage1Res.text.slice(0, 4800)}\n\nVERIFIZIERTE QUELLEN-CHUNKS:\n${JSON.stringify(indexedChunks, null, 2)}\n\nErstelle ein JSON-Array mit bis zu 6 deutschen Feed-Beiträgen:\n[{"chunkIndex":0,"title":"...","subtitle":"...","publisherName":"...","feedText":"55-80 Wörter Essenz","articleBody":"140-220 Wörter Aufbereitung","keyInsight":"1 Kernsatz","challengePrompt":"1 Weiterdenkfrage","primaryTopic":"${validTopics[0]}"}]\nAntworte AUSSCHLIESSLICH mit dem JSON-Array.`;
+        const stage2Prompt = `Du hast folgende verifizierte Web-Recherche durchgeführt:\n${stage1Res.text.slice(0, 4800)}\n\nVERIFIZIERTE QUELLEN-CHUNKS:\n${JSON.stringify(indexedChunks, null, 2)}\n\nErstelle ein JSON-Array mit bis zu 6 deutschen Feed-Beiträgen:\n[{"chunkIndex":0,"title":"...","subtitle":"...","publisherName":"...","feedText":"55-80 Wörter Essenz","articleBody":"140-220 Wörter Aufbereitung","keyInsight":"1 Kernsatz","challengePrompt":"1 Weiterdenkfrage","cardTakeaways":["2-3 konkrete, nicht-triviale Fakten ohne Titelwiederholung, ohne Einwände, ohne Emojis"],"primaryTopic":"${validTopics[0]}"}]\nAntworte AUSSCHLIESSLICH mit dem JSON-Array.`;
 
         const stage2Res = await callAiModel(stage2Prompt, {
           systemInstruction: 'Du bist Chefredakteur der App Atmen. Antworte ausschließlich als valides JSON-Array.',
@@ -2082,6 +2119,7 @@ export class OpenWebHarvester {
           ? `c/${cleanHint.toLowerCase().replace(/\s+/g, '_')}`
           : (TOPIC_SPACE_MAP[primaryTopic]?.space || 'c/dialektik');
 
+        const cleanedTakeaways = sanitizeCardTakeaways(entry.cardTakeaways, title);
         const candidate: FeedItem = sanitizeCuratedFeedItem({
           id: itemId,
           type: 'deep_dive',
@@ -2132,6 +2170,7 @@ export class OpenWebHarvester {
           flair: '🌐 Live-Web-Recherche',
           keyInsight: typeof entry.keyInsight === 'string' ? entry.keyInsight.trim() : '',
           challengePrompt: typeof entry.challengePrompt === 'string' ? entry.challengePrompt.trim() : '',
+          ...(cleanedTakeaways.length >= 2 ? { cardTakeaways: cleanedTakeaways } : {}),
           upvotesCount: 0,
           awardsCount: { gold: 0, brain: 0, spark: 0 },
           sourceTrustLevel: primaryTopic === 'science_society' ? 'verified_creator' : 'deep_essay',
@@ -2241,10 +2280,287 @@ export class OpenWebHarvester {
   }
 
   /**
+   * 8e. Curated "Best of the Web" Lane (Lobste.rs Hottest, Kagi Small Web, LessWrong Curated)
+   * Uses direct JSON/RSS in Node/Native and CORS-safe JSON/rss2json in Browser. Never throws; returns [] on error.
+   */
+  public static async harvestBestOfTheWeb(
+    limit = 6,
+    cursor = 0,
+    excludeIds?: Set<string>,
+    excludeTitles?: Set<string>
+  ): Promise<FeedItem[]> {
+    const isBrowserEnv = this.isBrowserEnvironment();
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const items: FeedItem[] = [];
+    const seenUrls = new Set<string>();
+    const seenLocalTitles = new Set<string>();
+
+    const tryAccept = (candidate: FeedItem): void => {
+      if (items.length >= limit) return;
+      if (!candidate.title) return;
+      if (this.isKnownCandidate({ id: candidate.id, title: candidate.title }, excludeIds, excludeTitles)) return;
+      const normTitle = this.normalizeTitleKey(candidate.title);
+      if (normTitle && seenLocalTitles.has(normTitle)) return;
+      const canon = (candidate.canonicalUrl || candidate.sourceReferences?.[0]?.originalUrl || candidate.id).toLowerCase();
+      if (seenUrls.has(canon)) return;
+      const sanitized = sanitizeCuratedFeedItem(candidate);
+      if (!isSupportedFeedLanguage(sanitized.title || '', `${sanitized.subtitle || ''} ${sanitized.feedText || ''}`)) {
+        return;
+      }
+      if (!satisfiesDefaultCuratedStandard(sanitized)) return;
+      if (normTitle) seenLocalTitles.add(normTitle);
+      seenUrls.add(canon);
+      items.push(sanitized);
+    };
+
+    const fetchLobstersHottest = async (): Promise<FeedItem[]> => {
+      try {
+        const res = await this.fetchWithTimeout('https://lobste.rs/hottest.json', 3000);
+        if (!res.ok) return [];
+        const raw = await res.json();
+        const stories = Array.isArray(raw) ? raw : [];
+        const out: FeedItem[] = [];
+        for (const story of stories) {
+          if (out.length >= limit) break;
+          const title = typeof story?.title === 'string' ? story.title.trim() : '';
+          const shortId = typeof story?.short_id === 'string' ? story.short_id.trim() : '';
+          if (!title || !shortId) continue;
+          const score = typeof story?.score === 'number' ? story.score : 0;
+          const commentsCount = typeof story?.comment_count === 'number' ? story.comment_count : 0;
+          if (score < 15) continue;
+
+          const commentsUrl = typeof story?.comments_url === 'string' && story.comments_url
+            ? story.comments_url
+            : `https://lobste.rs/s/${shortId}`;
+          const targetUrl = typeof story?.url === 'string' && story.url ? story.url : commentsUrl;
+          let domain = 'lobste.rs';
+          try {
+            domain = new URL(targetUrl).hostname.replace(/^www\./, '');
+          } catch {
+            domain = 'lobste.rs';
+          }
+          if (!isEditorialQualityHackerNewsStory(title, domain)) continue;
+
+          const rawDesc = this.stripXmlAndHtml(typeof story?.description_plain === 'string' ? story.description_plain : String(story?.description || ''));
+          const tags = Array.isArray(story?.tags) ? story.tags.map(String).filter(Boolean).slice(0, 3) : [];
+          const tagsLabel = tags.length > 0 ? tags.join(', ') : 'Systems & Knowledge';
+          const fallbackCopy = `Ausgewählter Fachbeitrag auf Lobste.rs (${score} Punkte, ${commentsCount} Kommentare) bei ${domain} im Themenfeld ${tagsLabel}: „${title}“ beleuchtet technische Architektur, Praxisfolgen und empirische Einordnung.`;
+          const feedText = rawDesc.length >= 140
+            ? (rawDesc.length > 440 ? `${rawDesc.slice(0, 437)}…` : rawDesc)
+            : fallbackCopy;
+          const articleBody = rawDesc.length >= 140
+            ? `${title}\n\n${rawDesc}\n\nPrimärquelle: ${domain} (${targetUrl}) • Lobste.rs Diskussion (${score} Punkte, ${commentsCount} Kommentare): ${commentsUrl}`
+            : `${title}\n\n${fallbackCopy}\n\nPrimärquelle: ${domain} (${targetUrl})\nLobste.rs Diskussion: ${commentsUrl}`;
+          const primaryTopic = classifyTopicDeterministically(title, `${tagsLabel} ${feedText}`, 'ai_apple');
+          const pubAt = typeof story?.created_at === 'string' && story.created_at ? story.created_at : new Date().toISOString();
+
+          out.push({
+            id: `openweb-lobsters-${shortId}`,
+            type: 'quick_insight',
+            format: 'concise_insight',
+            title,
+            subtitle: `${domain} • Lobste.rs (${score} Punkte)`,
+            feedText,
+            articleBody,
+            body: feedText,
+            topics: [primaryTopic, 'science_society'].filter((t, idx, arr) => arr.indexOf(t) === idx) as TopicTag[],
+            primaryTopic,
+            sourceReferences: [
+              {
+                title,
+                publisher: `${domain} (Lobste.rs)`,
+                author: typeof story?.submitter_user === 'string' ? story.submitter_user : domain,
+                originalUrl: targetUrl,
+                publicationTimestamp: pubAt,
+                retrievalTimestamp: new Date().toISOString(),
+                isVerified: true
+              }
+            ],
+            publishedAt: pubAt,
+            publicationDateReliable: Boolean(story?.created_at),
+            firstSeenAt: new Date().toISOString(),
+            generatedAt: new Date().toISOString(),
+            estimatedReadingMinutes: Math.max(1, Math.ceil(articleBody.split(/\s+/).length / 160)),
+            relevanceExplanation: `Kuratierte „Best of the Web“-Empfehlung über Lobste.rs (${score} Punkte).`,
+            contentStatus: 'editorial_briefing',
+            isDailyEdition: true,
+            editionDate: todayStr,
+            isTeachingRelated: primaryTopic === 'german_didactics',
+            isChallengingPerspective: false,
+            isDemonstration: false,
+            aiAssisted: false,
+            factReviewStatus: 'community_discussion',
+            provenanceSummary: `Kuratierter Webfund über Lobste.rs (${domain}, ${score} Punkte).`,
+            wordCount: Math.max(40, articleBody.split(/\s+/).length),
+            evidenceTier: 'publisher_excerpt',
+            contentOrigin: 'live_ingested',
+            contentHash: `lobsters-${shortId}`,
+            canonicalUrl: targetUrl,
+            hasAuthenticImage: false,
+            space: TOPIC_SPACE_MAP[primaryTopic]?.space || 'c/acceleration',
+            flair: '🧭 Best of Web',
+            keyInsight: `${domain} (${tagsLabel}): ${title.slice(0, 120)}`,
+            upvotesCount: 0,
+            awardsCount: { gold: 0, brain: 0, spark: 0 },
+            externalCommunityScore: {
+              platform: 'Lobste.rs',
+              points: score,
+              commentsCount,
+              discussionUrl: commentsUrl
+            },
+            sourceTrustLevel: 'community_curated',
+            sourceDomain: domain,
+            sourceBroadcasterName: `${domain} (Lobste.rs)`,
+            comments: []
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    };
+
+    const bestOfWebFeeds: RawFeedSource[] = [
+      {
+        id: 'bestweb-lesswrong-curated',
+        name: 'LessWrong Curated',
+        url: 'https://www.lesswrong.com/feed.xml?view=curated-rss',
+        primaryTopic: 'philosophy_ethics',
+        topics: ['philosophy_ethics', 'ai_apple'],
+        defaultEvidenceTier: 'publisher_excerpt',
+        defaultAuthor: 'LessWrong Curated',
+        language: 'en'
+      },
+      {
+        id: 'bestweb-kagi-smallweb',
+        name: 'Kagi Small Web',
+        url: 'https://kagi.com/api/v1/smallweb/feed',
+        primaryTopic: 'science_society',
+        topics: ['science_society', 'ai_apple'],
+        defaultEvidenceTier: 'publisher_excerpt',
+        defaultAuthor: 'Kagi Small Web',
+        language: 'en'
+      }
+    ];
+
+    const fetchCuratedFeedLane = async (source: RawFeedSource): Promise<FeedItem[]> => {
+      try {
+        if (!isBrowserEnv) {
+          const res = await fetchSingleFeed(source, 3000);
+          if (!res.success || res.entries.length === 0) return [];
+          return res.entries.slice(0, 4).map(entry => {
+            const item = normalizeFeedEntry(entry, source, todayStr);
+            return {
+              ...item,
+              flair: '🧭 Best of Web',
+              sourceTrustLevel: 'deep_essay' as const
+            };
+          });
+        }
+
+        const proxyUrl = `https://api.rss2json.com/v1/api.json?rss_url=${encodeURIComponent(source.url)}`;
+        const res = await this.fetchWithTimeout(proxyUrl, 3000);
+        if (!res.ok) return [];
+        const data = await res.json();
+        const rssItems = Array.isArray(data?.items) ? data.items : [];
+        const out: FeedItem[] = [];
+        for (const entry of rssItems.slice(0, 4)) {
+          const title = typeof entry?.title === 'string' ? entry.title.trim() : '';
+          const link = typeof entry?.link === 'string' ? entry.link.trim() : '';
+          const cleanBody = this.stripXmlAndHtml(String(entry?.content || entry?.description || ''));
+          if (!title || !link || cleanBody.length < 120) continue;
+          let domain = 'web';
+          try {
+            domain = new URL(link).hostname.replace(/^www\./, '');
+          } catch {
+            domain = 'web';
+          }
+          const primaryTopic = classifyTopicDeterministically(title, cleanBody, source.primaryTopic);
+          const pubAt = typeof entry?.pubDate === 'string' && entry.pubDate ? new Date(entry.pubDate).toISOString() : new Date().toISOString();
+          const feedText = cleanBody.length > 430 ? `${cleanBody.slice(0, 427)}…` : cleanBody;
+          out.push({
+            id: `openweb-bestweb-${this.normalizeTitleKey(title).slice(0, 28)}`,
+            type: 'deep_dive',
+            format: 'sourced_update',
+            title,
+            subtitle: `${source.name} • ${domain}`,
+            feedText,
+            articleBody: cleanBody,
+            body: cleanBody,
+            topics: [primaryTopic, 'philosophy_ethics'].filter((t, idx, arr) => arr.indexOf(t) === idx) as TopicTag[],
+            primaryTopic,
+            sourceReferences: [
+              {
+                title,
+                publisher: source.name,
+                author: typeof entry?.author === 'string' && entry.author ? entry.author : source.defaultAuthor || source.name,
+                originalUrl: link,
+                publicationTimestamp: pubAt,
+                retrievalTimestamp: new Date().toISOString(),
+                isVerified: true
+              }
+            ],
+            publishedAt: pubAt,
+            publicationDateReliable: Boolean(entry?.pubDate),
+            firstSeenAt: new Date().toISOString(),
+            generatedAt: new Date().toISOString(),
+            estimatedReadingMinutes: Math.max(2, Math.ceil(cleanBody.split(/\s+/).length / 170)),
+            relevanceExplanation: `Kuratierter Indie-Essay aus ${source.name}.`,
+            contentStatus: 'editorial_briefing',
+            isDailyEdition: true,
+            editionDate: todayStr,
+            isTeachingRelated: primaryTopic === 'german_didactics',
+            isChallengingPerspective: false,
+            isDemonstration: false,
+            aiAssisted: false,
+            factReviewStatus: 'curated_illustrative',
+            provenanceSummary: `Kuratiertes Best-of-the-Web-Essay via ${source.name}.`,
+            wordCount: Math.max(40, cleanBody.split(/\s+/).length),
+            evidenceTier: 'publisher_excerpt',
+            contentOrigin: 'live_ingested',
+            contentHash: `bestweb-${this.normalizeTitleKey(title).slice(0, 24)}`,
+            canonicalUrl: link,
+            hasAuthenticImage: false,
+            space: TOPIC_SPACE_MAP[primaryTopic]?.space || 'c/dialektik',
+            flair: '🧭 Best of Web',
+            keyInsight: cleanBody.split(/(?<=[.!?])\s+/)[0]?.slice(0, 200) || title,
+            upvotesCount: 0,
+            awardsCount: { gold: 0, brain: 0, spark: 0 },
+            sourceTrustLevel: 'deep_essay',
+            sourceDomain: domain,
+            sourceBroadcasterName: source.name,
+            comments: []
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    };
+
+    const selectedFeed = bestOfWebFeeds[cursor % bestOfWebFeeds.length];
+    const [lobstersRes, curatedFeedRes] = await Promise.allSettled([
+      fetchLobstersHottest(),
+      fetchCuratedFeedLane(selectedFeed)
+    ]);
+
+    const combined: FeedItem[] = [];
+    if (lobstersRes.status === 'fulfilled') combined.push(...lobstersRes.value);
+    if (curatedFeedRes.status === 'fulfilled') combined.push(...curatedFeedRes.value);
+
+    for (const cand of combined) {
+      tryAccept(cand);
+      if (items.length >= limit) break;
+    }
+
+    return items;
+  }
+
+  /**
    * 9. Dual-Engine Multi-Lane Internet Discovery Engine
    * Engine A: Live Gemini Web Search Grounding (`gemini-4-hydrogen` default).
-   * Engine B: CORS-open Web APIs (Tagesschau JSON & Saxony, Wikipedia Current News & Gems, OpenAlex, HN, Art Museums, Rotating RSS).
-   * Respects persistent cursor rotation so sequential clicks yield fresh, unseen articles and genuinely exercise AI Gatekeeper.
+   * Engine B: CORS-open Web APIs (Tagesschau JSON & Saxony, Best-of-the-Web, OpenAlex, HN, Art Museums, Rotating RSS).
+   * Runs `harvestWikipediaRandomGems` ONLY when `topicHint` targets serendipity/wikipedia or as a late fallback (< 8 items).
    */
   public static async harvestMultiLaneInternetDiscovery(
     options: MultiLaneDiscoveryOptions = {}
@@ -2275,10 +2591,12 @@ export class OpenWebHarvester {
     const existingUrls = new Set<string>();
 
     const combinedExcludeIds = new Set([...existingIds, ...seenIds]);
+    const wantsWikipediaOrSerendipity = /serendipity|wikipedia/i.test(options.topicHint || '');
 
     const [
       aiSearchResult,
       rssResult,
+      bestOfWebResult,
       tagesschauJsonResult,
       spaceScienceResult,
       wikiCurrentNewsResult,
@@ -2312,6 +2630,7 @@ export class OpenWebHarvester {
             errorMessage: 'Kein aktiver KI-Schlüssel konfiguriert.'
           }),
       this.harvestRotatingRssFeeds(isBrowserEnv ? 16 : 20, options.storage, combinedExcludeIds, existingTitles),
+      this.harvestBestOfTheWeb(6, cursor, combinedExcludeIds, existingTitles),
       ContinuousLiveNewsService.fetchTagesschauLiveJson(12)
         .then(tsItems => tsItems.filter(it => !this.isKnownCandidate(it, combinedExcludeIds, existingTitles)).slice(0, 2))
         .catch(() => []),
@@ -2321,7 +2640,9 @@ export class OpenWebHarvester {
         .catch(() => []),
       this.harvestOpenAlexPapers(3, cursor, options.topicHint)
         .then(oa => oa.filter(it => !this.isKnownCandidate(it, combinedExcludeIds, existingTitles))),
-      this.harvestWikipediaRandomGems(6, cursor, combinedExcludeIds, existingTitles),
+      wantsWikipediaOrSerendipity
+        ? this.harvestWikipediaRandomGems(6, cursor, combinedExcludeIds, existingTitles)
+        : Promise.resolve([]),
       this.harvestWikipediaGems()
         .then(wf => wf.filter(it => !this.isKnownCandidate(it, combinedExcludeIds, existingTitles))),
       this.harvestTechFrontpage(10, cursor, combinedExcludeIds, existingTitles),
@@ -2349,6 +2670,7 @@ export class OpenWebHarvester {
     };
 
     collect(rssResult);
+    collect(bestOfWebResult);
     collect(spaceScienceResult);
     collect(hnResult);
     collect(redditResult);
@@ -2380,41 +2702,62 @@ export class OpenWebHarvester {
     let preDuplicateCount = 0;
     let preRejectedCount = 0;
 
-    for (const item of openWebRawCandidates) {
-      if (item.isStaticFallback || isDeprecatedShowcaseStarterItem(item)) {
-        preRejectedCount++;
-        continue;
-      }
-      if (this.isKnownCandidate(item, combinedExcludeIds, seenTitles)) {
-        preDuplicateCount++;
-        continue;
-      }
+    const filterAndAcceptCandidates = (rawList: FeedItem[]) => {
+      for (const item of rawList) {
+        if (item.isStaticFallback || isDeprecatedShowcaseStarterItem(item)) {
+          preRejectedCount++;
+          continue;
+        }
+        if (this.isKnownCandidate(item, combinedExcludeIds, seenTitles)) {
+          preDuplicateCount++;
+          continue;
+        }
 
-      const normTitle = this.normalizeTitleKey(item.title || '');
-      const canon = (item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || item.id).toLowerCase();
-      if (seenUrls.has(canon)) {
-        preDuplicateCount++;
-        continue;
-      }
+        const normTitle = this.normalizeTitleKey(item.title || '');
+        const canon = (item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || item.id).toLowerCase();
+        if (seenUrls.has(canon)) {
+          preDuplicateCount++;
+          continue;
+        }
 
-      const sanitized = sanitizeCuratedFeedItem(item);
-      const wetlabContext = `${sanitized.title || ''} ${sanitized.subtitle || ''} ${sanitized.feedText || ''}`;
-      if (
-        !isSupportedFeedLanguage(sanitized.title || '', `${sanitized.subtitle || ''} ${sanitized.feedText || ''}`) ||
-        IRRELEVANT_WETLAB_OR_NICHE_ACADEMIC_REGEX.test(wetlabContext)
-      ) {
-        preRejectedCount++;
-        continue;
-      }
+        const sanitized = sanitizeCuratedFeedItem(item);
+        const wetlabContext = `${sanitized.title || ''} ${sanitized.subtitle || ''} ${sanitized.feedText || ''}`;
+        if (
+          !isSupportedFeedLanguage(sanitized.title || '', `${sanitized.subtitle || ''} ${sanitized.feedText || ''}`) ||
+          IRRELEVANT_WETLAB_OR_NICHE_ACADEMIC_REGEX.test(wetlabContext)
+        ) {
+          preRejectedCount++;
+          continue;
+        }
 
-      if (satisfiesDefaultCuratedStandard(sanitized)) {
-        if (normTitle.length > 5) seenTitles.add(normTitle);
-        seenUrls.add(canon);
-        candidatePool.push(sanitized);
-      } else {
-        preRejectedCount++;
+        if (satisfiesDefaultCuratedStandard(sanitized)) {
+          if (normTitle.length > 5) seenTitles.add(normTitle);
+          seenUrls.add(canon);
+          candidatePool.push(sanitized);
+        } else {
+          preRejectedCount++;
+        }
       }
+    };
+
+    filterAndAcceptCandidates(openWebRawCandidates);
+
+    // Late fallback: run Wikipedia random gems only if the primary lanes combined yielded fewer than 8 items
+    let lateWikiFetchedCount = 0;
+    if (!wantsWikipediaOrSerendipity && finalAiGroundedItems.length + candidatePool.length < 8) {
+      const lateWikiItems = await this.harvestWikipediaRandomGems(6, cursor, combinedExcludeIds, seenTitles).catch(() => []);
+      lateWikiFetchedCount = lateWikiItems.length;
+      sourcesCheckedCount += lateWikiFetchedCount;
+      filterAndAcceptCandidates(lateWikiItems);
     }
+
+    // Prioritize high-resonance HN stories (points >= 120 or Frontier AI releases) and curated Best of the Web items
+    candidatePool.sort((a, b) => {
+      const hiA = this.isHighResonanceCommunityItem(a) ? 1 : 0;
+      const hiB = this.isHighResonanceCommunityItem(b) ? 1 : 0;
+      if (hiA !== hiB) return hiB - hiA;
+      return (b.externalCommunityScore?.points ?? 0) - (a.externalCommunityScore?.points ?? 0);
+    });
 
     // Interleave candidatePool round-robin across distinct domains (max 2 per domain, max 2 Tagesschau)
     const domainBuckets = new Map<string, FeedItem[]>();
@@ -2513,7 +2856,7 @@ export class OpenWebHarvester {
     }));
 
     const durationMs = Math.max(80, Date.now() - startTime);
-    const fetchedTotal = aiDiscovery.items.length + openWebRawCandidates.length;
+    const fetchedTotal = aiDiscovery.items.length + openWebRawCandidates.length + lateWikiFetchedCount;
     const totalRejected = gatekeeperRejectedCount + preRejectedCount;
 
     return {
