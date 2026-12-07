@@ -1,4 +1,4 @@
-import { FeedItem, TopicTag } from '../domain/types';
+import { CommunityHighlight, FeedItem, TopicTag } from '../domain/types';
 import { DEFAULT_SUBCHANNELS, normalizeSpaceHandle } from '../spaces/spaceRepository';
 import { OnTheFlyStreamService, generateHivemindStream } from '../synthesis/onTheFlyStreamService';
 import {
@@ -17,7 +17,12 @@ import { feedRepository } from '../data/feedRepository';
 import { REAL_KNOWLEDGE_VAULT } from '../data/realKnowledgeVault';
 import { defaultSnapshotLoader } from '../feed/SnapshotLoader';
 import { isRejectedLowResOrLogoUrl } from '../utils/imageQuality';
-import { ContinuousLiveNewsService } from '../data/continuousLiveNewsService';
+import {
+  ContinuousLiveNewsService,
+  fetchHackerNewsTopComments,
+  isLinkOnlyOrShortReply,
+  trimCommentExcerptAtSentenceBoundary
+} from '../data/continuousLiveNewsService';
 import {
   fetchArtInstituteArtworks,
   fetchWikipediaBrightDiscoveries
@@ -275,9 +280,9 @@ export interface SubchannelFlourishResult {
   usedAi: boolean;
 }
 
-const TOPIC_SUBREDDITS: Record<TopicTag, string[]> = {
+export const TOPIC_SUBREDDITS: Record<TopicTag, string[]> = {
   science_society: ['science', 'EverythingScience', 'AskHistorians'],
-  ai_apple: ['MachineLearning', 'LocalLLaMA', 'apple'],
+  ai_apple: ['singularity', 'LocalLLaMA', 'MachineLearning'],
   philosophy_ethics: ['philosophy', 'askphilosophy', 'CriticalTheory'],
   art_aesthetics: ['ArtHistory', 'ArchitecturePorn', 'museum'],
   sound_synthesis: ['synthesizers', 'modular', 'WeAreTheMusicMakers'],
@@ -417,9 +422,18 @@ export const BRIGHT_WEB_CHANNEL_FEEDS: Record<string, BrightWebFeedSpec[]> = {
   ],
   'c/acceleration': [
     { name: 'Simon Willison', rssUrl: 'https://simonwillison.net/atom/everything/', domain: 'simonwillison.net' },
-    { name: 'Hugging Face', rssUrl: 'https://huggingface.co/blog/feed.xml', domain: 'huggingface.co' },
+    { name: 'AINews by smol.ai', rssUrl: 'https://news.smol.ai/rss.xml', domain: 'news.smol.ai' },
+    { name: 'Hugging Face Blog', rssUrl: 'https://huggingface.co/blog/feed.xml', domain: 'huggingface.co' },
+    { name: 'OpenAI News', rssUrl: 'https://openai.com/news/rss.xml', domain: 'openai.com' },
+    { name: 'Anthropic News', rssUrl: 'https://www.anthropic.com/news/rss.xml', domain: 'anthropic.com' },
+    { name: 'Google DeepMind Blog', rssUrl: 'https://deepmind.google/blog/rss.xml', domain: 'deepmind.google' },
+    { name: 'Import AI', rssUrl: 'https://importai.substack.com/feed', domain: 'importai.substack.com' },
+    { name: 'Latent Space', rssUrl: 'https://www.latent.space/feed', domain: 'latent.space' },
+    { name: 'Ahead of AI', rssUrl: 'https://magazine.sebastianraschka.com/feed', domain: 'magazine.sebastianraschka.com' },
+    { name: 'One Useful Thing', rssUrl: 'https://www.oneusefulthing.org/feed', domain: 'oneusefulthing.org' },
+    { name: "Don't Worry About the Vase", rssUrl: 'https://thezvi.substack.com/feed', domain: 'thezvi.substack.com' },
     { name: 'MIT Technology Review', rssUrl: 'https://www.technologyreview.com/feed/', domain: 'technologyreview.com' },
-    { name: 'Ars Technica', rssUrl: 'https://feeds.arstechnica.com/arstechnica/technology-lab', domain: 'arstechnica.com' }
+    { name: 'Ars Technica Tech Lab', rssUrl: 'https://feeds.arstechnica.com/arstechnica/technology-lab', domain: 'arstechnica.com' }
   ]
 };
 
@@ -651,6 +665,123 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<
   }
 }
 
+function cleanRedditCommentBody(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return decodeHtmlEntities(raw)
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label: string) =>
+      /^https?:\/\//i.test(label.trim()) ? '' : label
+    )
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/(^|\n)>\s*/g, '$1')
+    .replace(/[*_`~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizeRedditPermalinkPath(permalink: string): string {
+  const trimmed = (permalink || '').trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      return new URL(trimmed).pathname;
+    } catch {
+      return '';
+    }
+  }
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
+interface RedditCommentNode {
+  kind?: string;
+  data?: {
+    id?: string;
+    author?: string;
+    body?: string;
+    score?: number;
+    stickied?: boolean;
+    permalink?: string;
+  };
+}
+
+/**
+ * Fetches verified top Reddit comments for a post permalink via
+ * `https://www.reddit.com${permalink}.json?limit=8&sort=top` (2400ms timeout).
+ * Never throws; returns `[]` on error or offline.
+ */
+export async function fetchRedditTopComments(
+  permalink: string,
+  subreddit: string,
+  limit = 3
+): Promise<CommunityHighlight[]> {
+  const pathPart = normalizeRedditPermalinkPath(permalink);
+  const cleanSub = (subreddit || '').replace(/^r\//i, '').trim() || 'MachineLearning';
+  if (!pathPart || limit <= 0) return [];
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 2400);
+  try {
+    const cleanPath = pathPart.replace(/\.json$/i, '');
+    const res = await fetch(`https://www.reddit.com${cleanPath}.json?limit=8&sort=top`, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' }
+    });
+    if (!res.ok) return [];
+    const json = (await res.json()) as unknown;
+    const commentsListing = Array.isArray(json) ? json[1] : json;
+    const children: RedditCommentNode[] = Array.isArray(
+      (commentsListing as { data?: { children?: unknown[] } })?.data?.children
+    )
+      ? ((commentsListing as { data: { children: RedditCommentNode[] } }).data.children)
+      : [];
+
+    const highlights: CommunityHighlight[] = [];
+    for (const node of children) {
+      if (highlights.length >= limit) break;
+      if (!node || node.kind === 'more' || !node.data) continue;
+      const c = node.data;
+      if (c.stickied === true) continue;
+
+      const author = typeof c.author === 'string' ? c.author.trim() : '';
+      if (!author || /^AutoModerator$/i.test(author) || /^\[?(?:deleted|removed)\]?$/i.test(author)) {
+        continue;
+      }
+
+      const rawBody = typeof c.body === 'string' ? c.body.trim() : '';
+      if (!rawBody || /^\[?(?:deleted|removed)\]?$/i.test(rawBody)) continue;
+
+      const cleaned = cleanRedditCommentBody(rawBody);
+      if (isLinkOnlyOrShortReply(cleaned)) continue;
+
+      const excerpt = trimCommentExcerptAtSentenceBoundary(cleaned, 280);
+      if (excerpt.length < 80) continue;
+
+      const commentPermalink =
+        typeof c.permalink === 'string' && c.permalink.trim()
+          ? `https://www.reddit.com${c.permalink.startsWith('/') ? c.permalink : `/${c.permalink}`}`
+          : c.id
+            ? `https://www.reddit.com${cleanPath}${cleanPath.endsWith('/') ? '' : '/'}${c.id}`
+            : `https://www.reddit.com${cleanPath}`;
+
+      const score =
+        typeof c.score === 'number' && Number.isFinite(c.score) ? Math.round(c.score) : undefined;
+
+      highlights.push({
+        author,
+        platform: `r/${cleanSub}`,
+        ...(score !== undefined ? { score } : {}),
+        excerpt,
+        url: commentPermalink
+      });
+    }
+
+    return highlights;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
 export class SubchannelFlourishService {
   private static activeFlourishLocks = new Map<string, Promise<SubchannelFlourishResult>>();
   private static youtubeSearchPageCursor = 0;
@@ -873,75 +1004,203 @@ export class SubchannelFlourishService {
   }
 
   /**
-   * Lane 2A: Fetches curated high-signal Reddit discussions (`/r/<subreddit>/top.json?t=week`)
-   * and filters for substantive self-posts or high-resonance discussions matching the channel.
+   * Exposed wrapper for `fetchRedditTopComments`.
+   */
+  public static async fetchRedditTopComments(
+    permalink: string,
+    subreddit: string,
+    limit = 3
+  ): Promise<CommunityHighlight[]> {
+    return fetchRedditTopComments(permalink, subreddit, limit);
+  }
+
+  /**
+   * Lane 2A: Fetches curated high-signal Reddit discussions (`/r/<subreddit>/top.json`)
+   * and enriches top threads with real community comment highlights.
    */
   public static async fetchRedditCommunityLane(
     profile: SubchannelQueryProfile,
     today: string
   ): Promise<FeedItem[]> {
-    const items: FeedItem[] = [];
-    const targetSub = profile.subreddits[0] || 'DepthHub';
+    const isAiChannel =
+      profile.primaryTopic === 'ai_apple' ||
+      profile.spaceHandle.toLowerCase() === 'c/acceleration';
+
+    const targetSubs = isAiChannel
+      ? (profile.subreddits.length > 0 ? profile.subreddits : TOPIC_SUBREDDITS.ai_apple)
+      : [profile.subreddits[0] || 'DepthHub'];
+
+    interface RedditCandidate {
+      sub: string;
+      postId: string;
+      title: string;
+      selftext: string;
+      score: number;
+      numComments: number;
+      permalinkPath: string;
+      permalinkUrl: string;
+      externalUrl: string;
+      createdUtc?: number;
+      author?: string;
+    }
+
+    const candidates: RedditCandidate[] = [];
+    const seenPostIds = new Set<string>();
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3200);
-      const url = `https://www.reddit.com/r/${encodeURIComponent(targetSub)}/top.json?t=week&limit=6`;
-      const res = await fetch(url, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' }
-      });
-      clearTimeout(timeout);
-      if (!res.ok) return [];
-      const json = await res.json();
-      const children = Array.isArray(json?.data?.children) ? json.data.children : [];
+      const listingResults = await Promise.allSettled(
+        targetSubs.map(async sub => {
+          const url = isAiChannel
+            ? `https://www.reddit.com/r/${encodeURIComponent(sub)}/top.json?t=day&limit=5`
+            : `https://www.reddit.com/r/${encodeURIComponent(sub)}/top.json?t=week&limit=6`;
+          const json = await fetchJsonWithTimeout<{
+            data?: { children?: { data?: Record<string, unknown> }[] };
+          }>(url, 3200);
+          return { sub, json };
+        })
+      );
+
+      for (const settled of listingResults) {
+        if (settled.status !== 'fulfilled' || !settled.value.json) continue;
+        const { sub, json } = settled.value;
+        const children = Array.isArray(json?.data?.children) ? json.data.children : [];
+
+        for (let i = 0; i < children.length; i++) {
+          const post = children[i]?.data as Record<string, unknown> | undefined;
+          if (!post || post.over_18 || post.stickied) continue;
+          const title = String(post.title || '').trim();
+          const selftext = String(post.selftext || '').replace(/&#x200B;/g, '').trim();
+          const score = typeof post.score === 'number' ? post.score : 0;
+          const numComments = typeof post.num_comments === 'number' ? post.num_comments : 0;
+          if (title.length < 18 || score < 15) continue;
+
+          const postId = String(post.id || `${sub}-${i}`);
+          if (seenPostIds.has(postId)) continue;
+          seenPostIds.add(postId);
+
+          const rawPermalink = typeof post.permalink === 'string' ? post.permalink.trim() : '';
+          const permalinkPath = normalizeRedditPermalinkPath(rawPermalink);
+          const permalinkUrl = permalinkPath
+            ? `https://www.reddit.com${permalinkPath}`
+            : String(post.url || `https://www.reddit.com/r/${sub}`);
+          const externalUrl = String(post.url || permalinkUrl);
+
+          candidates.push({
+            sub,
+            postId,
+            title,
+            selftext,
+            score,
+            numComments,
+            permalinkPath,
+            permalinkUrl,
+            externalUrl,
+            createdUtc: typeof post.created_utc === 'number' ? post.created_utc : undefined,
+            author: typeof post.author === 'string' ? post.author : undefined
+          });
+        }
+      }
+
+      if (candidates.length === 0) return [];
+      if (isAiChannel) {
+        candidates.sort((a, b) => b.score - a.score);
+      }
+
+      const selectedCandidates = candidates.slice(0, isAiChannel ? 8 : 6);
+      const commentBatches = await Promise.allSettled(
+        selectedCandidates.slice(0, 6).map(cand =>
+          cand.permalinkPath
+            ? fetchRedditTopComments(cand.permalinkPath, cand.sub, 3)
+            : Promise.resolve([] as CommunityHighlight[])
+        )
+      );
+
       const now = new Date().toISOString();
+      const items: FeedItem[] = [];
 
-      for (let i = 0; i < children.length; i++) {
-        const post = children[i]?.data;
-        if (!post || post.over_18 || post.stickied) continue;
-        const title = String(post.title || '').trim();
-        const selftext = String(post.selftext || '').replace(/&#x200B;/g, '').trim();
-        const score = typeof post.score === 'number' ? post.score : 0;
-        const numComments = typeof post.num_comments === 'number' ? post.num_comments : 0;
-        if (title.length < 18 || score < 15) continue;
+      for (let i = 0; i < selectedCandidates.length; i++) {
+        const cand = selectedCandidates[i];
+        const settledComments = i < commentBatches.length ? commentBatches[i] : undefined;
+        const comments: CommunityHighlight[] =
+          settledComments && settledComments.status === 'fulfilled' ? settledComments.value : [];
 
-        const permalink = post.permalink
-          ? `https://www.reddit.com${post.permalink}`
-          : post.url || `https://www.reddit.com/r/${targetSub}`;
+        let substantiveBody = '';
+        let feedExcerpt = '';
+        let keyInsight = '';
 
-        const substantiveBody =
-          selftext.length >= 160
-            ? selftext.slice(0, 1400)
-            : `In der Fach-Community r/${targetSub} (${score} Punkte, ${numComments} Kommentare) wird die Fragestellung „${title}“ intensiv im Kontext von ${profile.displayTitle} diskutiert. Die Debatte verbindet praktische Erfahrungswerte mit strukturellen Gegenargumenten und zeigt, wo theoretische Modelle in der gelebten Praxis auf Reibung stoßen.`;
+        if (cand.selftext.length >= 160) {
+          substantiveBody = cand.selftext.slice(0, 1400);
+          feedExcerpt = cand.selftext.replace(/\s+/g, ' ').slice(0, 340);
+          keyInsight = cand.selftext.split(/(?<=[.!?])\s+/)[0]?.slice(0, 200) || cand.title;
+        } else if (comments.length > 0) {
+          const leadComment = comments[0];
+          const secondComment = comments[1];
+          const leadPrefix =
+            cand.selftext.length >= 60
+              ? `${cand.selftext.replace(/\s+/g, ' ').trim()} `
+              : '';
+          const firstReply = `${leadPrefix}In r/${cand.sub} (${cand.score} Punkte, ${cand.numComments} Kommentare) ordnet ${leadComment.author} zu „${cand.title}“ ein: „${leadComment.excerpt}“`;
+          const withSecond =
+            secondComment && firstReply.length < 340
+              ? `${firstReply} ${secondComment.author} ergänzt: „${trimCommentExcerptAtSentenceBoundary(secondComment.excerpt, 150)}“`
+              : firstReply;
 
-        const feedExcerpt =
-          selftext.length >= 160
-            ? selftext.replace(/\s+/g, ' ').slice(0, 340)
-            : substantiveBody;
+          substantiveBody = withSecond.replace(/\s+/g, ' ').trim();
+          if (substantiveBody.length < 160) {
+            substantiveBody = `${substantiveBody} Weiterführende Diskussionsbeiträge und Gegenpositionen liegen im Original-Thread auf r/${cand.sub} vor.`;
+          }
+          feedExcerpt = substantiveBody.slice(0, 360);
+          keyInsight = `r/${cand.sub} (${leadComment.author}): ${extractFirstSubstantiveSentence(leadComment.excerpt, cand.title).slice(0, 180)}`;
+        } else if (cand.selftext.length >= 80) {
+          substantiveBody = `In r/${cand.sub} (${cand.score} Punkte, ${cand.numComments} Kommentare) zu „${cand.title}“: ${cand.selftext.replace(/\s+/g, ' ').trim()}`;
+          if (substantiveBody.length < 160) {
+            substantiveBody = `${substantiveBody} Die Fach-Community diskutiert dazu Umsetzung, Rahmenbedingungen und Gegenargumente.`;
+          }
+          feedExcerpt = substantiveBody.slice(0, 360);
+          keyInsight = cand.selftext.split(/(?<=[.!?])\s+/)[0]?.slice(0, 200) || cand.title;
+        } else {
+          let linkedDomain = `r/${cand.sub}`;
+          try {
+            if (cand.externalUrl.startsWith('http')) {
+              linkedDomain = new URL(cand.externalUrl).hostname.replace(/^www\./, '');
+            }
+          } catch {}
+          substantiveBody = `In der Fach-Community r/${cand.sub} (${cand.score} Punkte, ${cand.numComments} Kommentare) wird die Fragestellung „${cand.title}“ (${linkedDomain}) intensiv im Kontext von ${profile.displayTitle} diskutiert. Die Debatte verbindet praktische Erfahrungswerte mit strukturellen Gegenargumenten und zeigt, wo theoretische Modelle in der gelebten Praxis auf Reibung stoßen.`;
+          feedExcerpt = substantiveBody;
+          keyInsight = `Praxisperspektive aus r/${cand.sub} zu „${cand.title}“ im Kontext von ${profile.displayTitle}.`;
+        }
+
+        const commentsBlock =
+          comments.length > 0
+            ? `\n\n### Top-Kommentare aus r/${cand.sub}\n${comments
+                .map(c => `- **u/${c.author}**${c.score !== undefined ? ` (${c.score} Punkte)` : ''}: „${c.excerpt}“`)
+                .join('\n')}`
+            : '';
+
+        const pubIso = cand.createdUtc ? new Date(cand.createdUtc * 1000).toISOString() : now;
 
         items.push({
-          id: `flourish-reddit-${profile.spaceHandle.replace(/[^a-z0-9]/gi, '_')}-${post.id || i}`,
+          id: `flourish-reddit-${profile.spaceHandle.replace(/[^a-z0-9]/gi, '_')}-${cand.postId}`,
           type: 'perspective',
           format: 'perspective_disagreement',
-          title,
-          subtitle: `r/${targetSub} • Community-Diskurs (${score} Punkte · ${numComments} Beiträge)`,
+          title: cand.title,
+          subtitle: `r/${cand.sub} • Community-Diskurs (${cand.score} Punkte · ${cand.numComments} Beiträge)`,
           feedText: feedExcerpt,
           body: substantiveBody,
-          articleBody: `### Praxis- & Community-Diskurs (r/${targetSub})\n\n${substantiveBody}\n\n**Original-Diskussion:** [Beitrag und ${numComments} Kommentare öffnen](${permalink})`,
+          articleBody: `### Praxis- & Community-Diskurs (r/${cand.sub})\n\n${substantiveBody}${commentsBlock}\n\n**Original-Diskussion:** [Beitrag und ${cand.numComments} Kommentare öffnen](${cand.permalinkUrl})`,
           topics: [profile.primaryTopic],
           primaryTopic: profile.primaryTopic,
           sourceReferences: [
             {
-              publisher: `Reddit r/${targetSub}`,
-              originalUrl: permalink,
-              title,
-              publicationTimestamp: post.created_utc ? new Date(post.created_utc * 1000).toISOString() : now,
+              publisher: `Reddit r/${cand.sub}`,
+              originalUrl: cand.permalinkUrl,
+              title: cand.title,
+              publicationTimestamp: pubIso,
               retrievalTimestamp: now,
-              author: post.author ? `u/${post.author}` : `r/${targetSub}`,
+              author: cand.author ? `u/${cand.author}` : `r/${cand.sub}`,
               isVerified: true
             }
           ],
-          publishedAt: post.created_utc ? new Date(post.created_utc * 1000).toISOString() : now,
+          publishedAt: pubIso,
           publicationDateReliable: true,
           generatedAt: now,
           estimatedReadingMinutes: Math.max(2, Math.ceil(substantiveBody.split(/\s+/).length / 180)),
@@ -952,140 +1211,181 @@ export class SubchannelFlourishService {
           isDemonstration: false,
           aiAssisted: false,
           factReviewStatus: 'community_discussion',
-          provenanceSummary: `💬 Community-Diskurs (r/${targetSub})`,
+          provenanceSummary: `💬 Community-Diskurs (r/${cand.sub})`,
           wordCount: substantiveBody.split(/\s+/).length,
           evidenceTier: 'publisher_excerpt',
           contentOrigin: 'live_ingested',
-          contentHash: `reddit-${post.id || i}`,
-          canonicalUrl: permalink,
+          contentHash: `reddit-${cand.postId}`,
+          canonicalUrl: cand.permalinkUrl,
           space: profile.spaceHandle,
           flair: 'Community-Diskurs',
-          keyInsight:
-            selftext.length >= 80
-              ? selftext.split(/(?<=[.!?])\s+/)[0].slice(0, 200)
-              : `Praxisperspektive aus r/${targetSub} zu „${title}“ im Kontext von ${profile.displayTitle}.`,
+          keyInsight,
+          ...(comments.length > 0 ? { communityHighlights: comments } : {}),
           externalCommunityScore: {
-            platform: `r/${targetSub}`,
-            points: score,
-            commentsCount: numComments,
-            discussionUrl: permalink
+            platform: `r/${cand.sub}`,
+            points: cand.score,
+            commentsCount: cand.numComments,
+            discussionUrl: cand.permalinkUrl
           },
           upvotesCount: 0,
           awardsCount: { gold: 0, brain: 0, spark: 0 },
           sourceTrustLevel: 'community_curated',
           sourceDomain: 'reddit.com',
-          sourceBroadcasterName: `r/${targetSub}`,
+          sourceBroadcasterName: `r/${cand.sub}`,
           isTeachingRelated: profile.primaryTopic === 'german_didactics',
           isChallengingPerspective: true,
           comments: []
         });
       }
+
+      return items;
     } catch {
-      // Safe fallback when offline or CORS-restricted
+      return [];
     }
-    return items;
   }
 
   /**
-   * Lane 2B: Fetches HackerNews Algolia high-signal stories matching the channel's community query.
+   * Lane 2B: Fetches HackerNews Algolia high-signal stories matching the channel's community query
+   * and enriches top stories with verified top-level community comments.
    */
   public static async fetchHackerNewsCommunityLane(
     profile: SubchannelQueryProfile,
     today: string
   ): Promise<FeedItem[]> {
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3000);
-      const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(profile.communityQuery)}&tags=story&hitsPerPage=4`;
-      const res = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (!res.ok) return [];
-      const data = await res.json();
-      const hits = Array.isArray(data?.hits) ? data.hits : [];
+      const isAiChannel =
+        profile.primaryTopic === 'ai_apple' ||
+        profile.spaceHandle.toLowerCase() === 'c/acceleration';
+
+      const url = isAiChannel
+        ? `https://hn.algolia.com/api/v1/search_by_date?query=${encodeURIComponent(profile.communityQuery)}&tags=story&numericFilters=points>40&hitsPerPage=8`
+        : `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(profile.communityQuery)}&tags=story&hitsPerPage=4`;
+      const data = await fetchJsonWithTimeout<HnAlgoliaResponse>(url, 3000);
+      const hits: HnAlgoliaHit[] = Array.isArray(data?.hits) ? data.hits : [];
       const now = new Date().toISOString();
 
-      return hits
-        .map((hit: any, idx: number): FeedItem | null => {
-          const title = String(hit?.title || '').trim();
-          const storyUrl = hit?.url || `https://news.ycombinator.com/item?id=${hit?.objectID}`;
-          if (!title || !storyUrl.startsWith('http')) return null;
+      const validHits = hits.filter(hit => {
+        const title = String(hit?.title || '').trim();
+        const storyUrl = hit?.url || `https://news.ycombinator.com/item?id=${hit?.objectID}`;
+        return Boolean(title && storyUrl.startsWith('http'));
+      });
+      if (validHits.length === 0) return [];
 
-          let domain = 'news.ycombinator.com';
-          try {
-            domain = new URL(storyUrl).hostname.replace(/^www\./, '');
-          } catch {}
-          const points = typeof hit?.points === 'number' ? hit.points : 0;
-          const numComments = typeof hit?.num_comments === 'number' ? hit.num_comments : 0;
-          const pubDate = hit?.created_at ? new Date(hit.created_at).toISOString() : now;
+      const commentBatches = await Promise.allSettled(
+        validHits.slice(0, 6).map(hit =>
+          hit?.objectID
+            ? fetchHackerNewsTopComments(String(hit.objectID), 3)
+            : Promise.resolve([] as CommunityHighlight[])
+        )
+      );
 
-          const storyBody = hit?.story_text
-            ? String(hit.story_text).replace(/<[^>]+>/g, ' ').trim()
+      return validHits.map((hit, idx): FeedItem => {
+        const title = String(hit?.title || '').trim();
+        const storyUrl = hit?.url || `https://news.ycombinator.com/item?id=${hit?.objectID}`;
+
+        let domain = 'news.ycombinator.com';
+        try {
+          domain = new URL(storyUrl).hostname.replace(/^www\./, '');
+        } catch {}
+        const points = typeof hit?.points === 'number' ? hit.points : 0;
+        const numComments = typeof hit?.num_comments === 'number' ? hit.num_comments : 0;
+        const pubDate = hit?.created_at ? new Date(hit.created_at).toISOString() : now;
+
+        const storyBody = hit?.story_text
+          ? cleanHtmlAndUrls(String(hit.story_text))
+          : '';
+
+        const settledComments = idx < commentBatches.length ? commentBatches[idx] : undefined;
+        const comments: CommunityHighlight[] =
+          settledComments && settledComments.status === 'fulfilled' ? settledComments.value : [];
+
+        let richBody = '';
+        let keyInsight = '';
+        if (storyBody.length >= 160) {
+          richBody = storyBody;
+          keyInsight = extractFirstSubstantiveSentence(storyBody, title);
+        } else if (comments.length > 0) {
+          const leadComment = comments[0];
+          const secondComment = comments[1];
+          richBody = `Zu „${title}“ (${domain}) ordnet ${leadComment.author} auf Hacker News (${points} Punkte, ${numComments} Kommentare) ein: „${leadComment.excerpt}“`;
+          if (secondComment && richBody.length < 340) {
+            richBody = `${richBody} ${secondComment.author} ergänzt: „${trimCommentExcerptAtSentenceBoundary(secondComment.excerpt, 150)}“`;
+          }
+          if (richBody.length < 160) {
+            richBody = `${richBody} Die Primärquelle bei ${domain} verzeichnet insgesamt ${numComments} Fachkommentare auf Hacker News.`;
+          }
+          keyInsight = `${leadComment.author} (${domain}): ${extractFirstSubstantiveSentence(leadComment.excerpt, title).slice(0, 180)}`;
+        } else {
+          richBody = `In der internationalen Fachdebatte zu ${profile.displayTitle} (${profile.spaceHandle}) analysiert dieser Beitrag auf ${domain} („${title}“) zentrale Mechanismen und Erfahrungswerte aus der Praxis. Mit ${points} Empfehlungen und ${numComments} Fachkommentaren gehört die Diskussion zu den meistbeachteten Debatten rund um ${profile.keywords.slice(0, 3).join(', ')}.`;
+          keyInsight = `Zentraler Diskussionsimpuls aus ${domain} zu „${title}“ für den Raum ${profile.displayTitle}.`;
+        }
+
+        const commentsBlock =
+          comments.length > 0
+            ? `\n\n### Stimmen aus der Hacker-News-Diskussion\n${comments
+                .map(c => `- **${c.author}:** „${c.excerpt}“`)
+                .join('\n')}`
             : '';
 
-          const richBody =
-            storyBody.length >= 160
-              ? storyBody
-              : `In der internationalen Fachdebatte zu ${profile.displayTitle} (${profile.spaceHandle}) analysiert dieser Beitrag auf ${domain} („${title}“) zentrale Mechanismen und Erfahrungswerte aus der Praxis. Mit ${points} Empfehlungen und ${numComments} Fachkommentaren gehört die Diskussion zu den meistbeachteten Debatten rund um ${profile.keywords.slice(0, 3).join(', ')}.`;
-
-          return {
-            id: `flourish-hn-${profile.spaceHandle.replace(/[^a-z0-9]/gi, '_')}-${hit?.objectID || idx}`,
-            type: 'deep_dive',
-            format: 'sourced_update',
-            title,
-            subtitle: `${domain} • Fachdiskurs (${points} HN-Punkte · ${numComments} Kommentare)`,
-            feedText: richBody.slice(0, 360),
-            body: richBody,
-            articleBody: `### Internationale Fachdiskussion (${domain})\n\n${richBody}\n\n- **Primärquelle:** [${title} (${domain})](${storyUrl})\n- **Diskussion:** [${numComments} Beiträge auf Hacker News](https://news.ycombinator.com/item?id=${hit?.objectID})`,
-            topics: [profile.primaryTopic],
-            primaryTopic: profile.primaryTopic,
-            sourceReferences: [
-              {
-                publisher: domain,
-                originalUrl: storyUrl,
-                title,
-                publicationTimestamp: pubDate,
-                retrievalTimestamp: now,
-                author: hit?.author || domain,
-                isVerified: true
-              }
-            ],
-            publishedAt: pubDate,
-            publicationDateReliable: Boolean(hit?.created_at),
-            generatedAt: now,
-            estimatedReadingMinutes: 3,
-            relevanceExplanation: `Kuratierter Fachbeitrag für ${profile.displayTitle} (${profile.spaceHandle}).`,
-            contentStatus: 'editorial_briefing',
-            isDailyEdition: false,
-            editionDate: today,
-            isDemonstration: false,
-            aiAssisted: false,
-            factReviewStatus: 'community_discussion',
-            provenanceSummary: `🌐 Fachdiskurs (${domain})`,
-            wordCount: richBody.split(/\s+/).length,
-            evidenceTier: 'publisher_excerpt',
-            contentOrigin: 'live_ingested',
-            contentHash: `flourish-hn-${hit?.objectID || idx}`,
-            canonicalUrl: storyUrl,
-            space: profile.spaceHandle,
-            flair: 'Fachdiskurs',
-            keyInsight: `Zentraler Diskussionsimpuls aus ${domain} zu „${title}“ für den Raum ${profile.displayTitle}.`,
-            externalCommunityScore: {
-              platform: 'Hacker News',
-              points,
-              commentsCount: numComments,
-              discussionUrl: `https://news.ycombinator.com/item?id=${hit?.objectID}`
-            },
-            upvotesCount: 0,
-            awardsCount: { gold: 0, brain: 0, spark: 0 },
-            sourceTrustLevel: 'community_curated',
-            sourceDomain: domain,
-            sourceBroadcasterName: domain,
-            isTeachingRelated: profile.primaryTopic === 'german_didactics',
-            isChallengingPerspective: false,
-            comments: []
-          };
-        })
-        .filter((x: FeedItem | null): x is FeedItem => x !== null);
+        return {
+          id: `flourish-hn-${profile.spaceHandle.replace(/[^a-z0-9]/gi, '_')}-${hit?.objectID || idx}`,
+          type: 'deep_dive',
+          format: 'sourced_update',
+          title,
+          subtitle: `${domain} • Fachdiskurs (${points} HN-Punkte · ${numComments} Kommentare)`,
+          feedText: richBody.slice(0, 360),
+          body: richBody,
+          articleBody: `### Internationale Fachdiskussion (${domain})\n\n${richBody}${commentsBlock}\n\n- **Primärquelle:** [${title} (${domain})](${storyUrl})\n- **Diskussion:** [${numComments} Beiträge auf Hacker News](https://news.ycombinator.com/item?id=${hit?.objectID})`,
+          topics: [profile.primaryTopic],
+          primaryTopic: profile.primaryTopic,
+          sourceReferences: [
+            {
+              publisher: domain,
+              originalUrl: storyUrl,
+              title,
+              publicationTimestamp: pubDate,
+              retrievalTimestamp: now,
+              author: hit?.author || domain,
+              isVerified: true
+            }
+          ],
+          publishedAt: pubDate,
+          publicationDateReliable: Boolean(hit?.created_at),
+          generatedAt: now,
+          estimatedReadingMinutes: 3,
+          relevanceExplanation: `Kuratierter Fachbeitrag für ${profile.displayTitle} (${profile.spaceHandle}).`,
+          contentStatus: 'editorial_briefing',
+          isDailyEdition: false,
+          editionDate: today,
+          isDemonstration: false,
+          aiAssisted: false,
+          factReviewStatus: 'community_discussion',
+          provenanceSummary: `🌐 Fachdiskurs (${domain})`,
+          wordCount: richBody.split(/\s+/).length,
+          evidenceTier: 'publisher_excerpt',
+          contentOrigin: 'live_ingested',
+          contentHash: `flourish-hn-${hit?.objectID || idx}`,
+          canonicalUrl: storyUrl,
+          space: profile.spaceHandle,
+          flair: 'Fachdiskurs',
+          keyInsight,
+          ...(comments.length > 0 ? { communityHighlights: comments } : {}),
+          externalCommunityScore: {
+            platform: 'Hacker News',
+            points,
+            commentsCount: numComments,
+            discussionUrl: `https://news.ycombinator.com/item?id=${hit?.objectID}`
+          },
+          upvotesCount: 0,
+          awardsCount: { gold: 0, brain: 0, spark: 0 },
+          sourceTrustLevel: 'community_curated',
+          sourceDomain: domain,
+          sourceBroadcasterName: domain,
+          isTeachingRelated: profile.primaryTopic === 'german_didactics',
+          isChallengingPerspective: false,
+          comments: []
+        };
+      });
     } catch {
       return [];
     }
@@ -1749,8 +2049,10 @@ export class SubchannelFlourishService {
       SubchannelFlourishService.brightWebFeedCursorBySpace.set(spaceKey, prevCursor + 1);
     }
 
-    const feedBatchSize = Math.min(3, channelFeeds.length);
-    const startIdx = channelFeeds.length > 0 ? (cursor * 2) % channelFeeds.length : 0;
+    const feedBatchSize =
+      spaceKey === 'c/acceleration' ? Math.min(5, channelFeeds.length) : Math.min(3, channelFeeds.length);
+    const cursorStep = spaceKey === 'c/acceleration' ? 4 : 2;
+    const startIdx = channelFeeds.length > 0 ? (cursor * cursorStep) % channelFeeds.length : 0;
     const selectedFeeds = Array.from({ length: feedBatchSize }, (_, offset) =>
       channelFeeds[(startIdx + offset) % channelFeeds.length]
     );

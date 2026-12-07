@@ -5296,6 +5296,59 @@ const ACTIVE_CORE_SOURCES: RawFeedSource[] = [
     "defaultEvidenceTier": "permitted_full_text",
     "defaultAuthor": "Randall Munroe",
     "language": "en"
+  },
+  {
+    "id": "ainews-smol-ai",
+    "name": "AINews by smol.ai",
+    "url": "https://news.smol.ai/rss.xml",
+    "primaryTopic": "ai_apple",
+    "topics": [
+      "ai_apple",
+      "opportunities_growth"
+    ],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "swyx & AINews",
+    "language": "en"
+  },
+  {
+    "id": "anthropic-news",
+    "name": "Anthropic News & Research",
+    "url": "https://www.anthropic.com/news/rss.xml",
+    "primaryTopic": "ai_apple",
+    "topics": [
+      "ai_apple",
+      "philosophy_ethics"
+    ],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Anthropic",
+    "language": "en"
+  },
+  {
+    "id": "import-ai-jack-clark",
+    "name": "Import AI (Jack Clark)",
+    "url": "https://importai.substack.com/feed",
+    "primaryTopic": "ai_apple",
+    "topics": [
+      "ai_apple",
+      "science_society",
+      "philosophy_ethics"
+    ],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Jack Clark",
+    "language": "en"
+  },
+  {
+    "id": "dont-worry-about-the-vase-zvi",
+    "name": "Don't Worry About the Vase (Zvi Mowshowitz)",
+    "url": "https://thezvi.substack.com/feed",
+    "primaryTopic": "ai_apple",
+    "topics": [
+      "ai_apple",
+      "philosophy_ethics"
+    ],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Zvi Mowshowitz",
+    "language": "en"
   }
 ];
 

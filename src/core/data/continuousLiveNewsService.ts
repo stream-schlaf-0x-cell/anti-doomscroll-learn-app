@@ -1,4 +1,4 @@
-import { FeedItem, FeedItemSchema, TOPIC_SPACE_MAP, TopicTag } from '../domain/types';
+import { CommunityHighlight, FeedItem, FeedItemSchema, TOPIC_SPACE_MAP, TopicTag } from '../domain/types';
 import { REAL_KNOWLEDGE_VAULT, EVERGREEN_INTERNET_CLASSICS } from './realKnowledgeVault';
 import { VERIFIED_FEED_SOURCES } from '../ingestion/sources';
 import { fetchAllFeeds } from '../ingestion/feedFetcher';
@@ -84,10 +84,106 @@ export function mapTagesschauRessortToTopic(ressort: string, title = '', content
   return classifyTopicDeterministically(title, content, 'science_society');
 }
 
+const FRONTIER_AI_BREAKTHROUGH_REGEX =
+  /\b(?:claude|gpt|openai|anthropic|deepmind|gemini|deepseek|qwen|llama|mistral|sonnet|opus|haiku|grok|system\s+card|model\s+card|open[-\s]?weights?|reasoning\s+models?|world\s+models?|arc-agi|swe-bench|frontier\s+ai|ai\s+agents?)\b/i;
+
+const HN_CORPORATE_DRAMA_OR_NOISE_REGEX =
+  /\b(?:car\s+subscriptions?|post-purchase\s+fees?|storms?\s+(?:meta|facebook|x|twitter|tiktok|google)['’]?s\s+offices?|storms?\s+[\w.'’-]+\s+offices?|restoring\s+.+\s+as\s+ceo|investors?\s+push\s+for\s+restoring|board\s+revolt)\b/i;
+
+/** Strips HTML tags, decodes common HTML entities, and collapses whitespace. */
+export function stripHtmlAndDecodeEntities(raw: string): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/<(?:p|br|div|li|blockquote)\b[^>]*\/?>/gi, ' ')
+    .replace(/<\/(?:p|div|li|blockquote)>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex: string) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_, dec: string) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&nbsp;|&#x200B;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;|&#39;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&ndash;/gi, '–')
+    .replace(/&mdash;/gi, '—')
+    .replace(/&lsquo;|&rsquo;/gi, '’')
+    .replace(/&ldquo;|&rdquo;/gi, '"')
+    .replace(/&hellip;/gi, '…')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Trims a comment excerpt cleanly to `maxChars` at a sentence boundary when possible. */
+export function trimCommentExcerptAtSentenceBoundary(text: string, maxChars = 280): string {
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (clean.length <= maxChars) return clean;
+  const slice = clean.slice(0, maxChars);
+  let lastSentenceEnd = -1;
+  for (let i = slice.length - 1; i >= 80; i--) {
+    const ch = slice[i];
+    if ((ch === '.' || ch === '!' || ch === '?') && (i === slice.length - 1 || /\s/.test(slice[i + 1]))) {
+      lastSentenceEnd = i;
+      break;
+    }
+  }
+  if (lastSentenceEnd >= 80) {
+    return slice.slice(0, lastSentenceEnd + 1).trim();
+  }
+  const lastSpace = slice.lastIndexOf(' ');
+  const cutoff = lastSpace >= 100 ? lastSpace : maxChars - 1;
+  return `${slice.slice(0, cutoff).trim()}…`;
+}
+
+/** Returns true if a cleaned reply is empty, deleted/flagged, < 80 chars, or link-only. */
+export function isLinkOnlyOrShortReply(cleanText: string): boolean {
+  if (!cleanText || cleanText.length < 80) return true;
+  if (/^\[?(?:deleted|dead|flagged|removed)\]?$/i.test(cleanText)) return true;
+  const proseWithoutUrls = cleanText
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\bwww\.\S+/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (proseWithoutUrls.length < 40) return true;
+  const words = proseWithoutUrls.split(/\s+/).filter(Boolean);
+  if (words.length < 5) return true;
+  return false;
+}
+
 /**
- * Builds substantive, non-boilerplate editorial card & article copy for Hacker News discoveries
- * so community tech/science findings satisfy Atmen's quality contract out of the box.
+ * Matches genuine Frontier AI model releases, benchmarks, open weights, system cards,
+ * and major AI labs so concise versioned titles (e.g. "Claude 4.5 Sonnet", "DeepSeek-V3.2 Released")
+ * pass editorial quality checks without opening the gate to bare CLI stubs or CEO drama.
  */
+export function isFrontierAiBreakthroughTitle(title: string, domain = ''): boolean {
+  const cleanTitle = (title || '').replace(/\s+/g, ' ').trim();
+  if (cleanTitle.length < 12) return false;
+  const words = cleanTitle.split(/\s+/).filter(Boolean);
+  if (words.length < 2) return false;
+
+  if (/^(?:show|ask|tell)\s+hn:\s*v?\d/i.test(cleanTitle)) return false;
+  if (/\b(?:release\s+notes?|changelog|hotfix|patch\s+notes?)\b/i.test(cleanTitle) && cleanTitle.length < 70) {
+    return false;
+  }
+  if (/\b(?:terminal borders?|dotfiles|tmux\b|neovim plugin|crate\s+v?\d|segfault|llama\.cpp\s+v?\d)\b/i.test(cleanTitle)) {
+    return false;
+  }
+  if (HN_CORPORATE_DRAMA_OR_NOISE_REGEX.test(cleanTitle) || /\b(?:ceo|lawsuit|sues|sued|fired|resigns?)\b/i.test(cleanTitle)) {
+    return false;
+  }
+  if (isIncomprehensibleWetLabPaper(cleanTitle, domain)) {
+    return false;
+  }
+
+  return FRONTIER_AI_BREAKTHROUGH_REGEX.test(cleanTitle);
+}
+
 /**
  * Filters out cryptic Hacker News aggregator stubs (e.g. bare version releases like "Ggml v1.0.0",
  * micro tool/terminal release notes, or dense wet-lab molecular biology papers) that lack
@@ -95,29 +191,98 @@ export function mapTagesschauRessortToTopic(ressort: string, title = '', content
  */
 export function isEditorialQualityHackerNewsStory(title: string, domain = ''): boolean {
   const cleanTitle = (title || '').replace(/\s+/g, ' ').trim();
-  if (cleanTitle.length < 24) return false;
   const words = cleanTitle.split(/\s+/).filter(Boolean);
-  if (words.length < 4) return false;
 
   if (/^(?:show|ask|tell)\s+hn:\s*v?\d/i.test(cleanTitle)) return false;
-  if (cleanTitle.length < 60 && /\bv?\d+\.\d+(?:\.\d+)?\b/i.test(cleanTitle)) return false;
   if (/\b(?:release\s+notes?|changelog|hotfix|patch\s+notes?)\b/i.test(cleanTitle) && cleanTitle.length < 70) {
     return false;
   }
   if (/\b(?:terminal borders?|dotfiles|tmux\b|neovim plugin|crate\s+v?\d|segfault)\b/i.test(cleanTitle)) {
     return false;
   }
-  if (
-    /\b(?:car\s+subscriptions?|post-purchase\s+fees?|storms?\s+(?:meta|facebook|x|twitter|tiktok|google)['’]?s\s+offices?|storms?\s+[\w.'’-]+\s+offices?|restoring\s+.+\s+as\s+ceo)\b/i.test(
-      cleanTitle
-    )
-  ) {
+  if (HN_CORPORATE_DRAMA_OR_NOISE_REGEX.test(cleanTitle)) {
     return false;
   }
   if (isIncomprehensibleWetLabPaper(cleanTitle, domain)) {
     return false;
   }
+
+  if (isFrontierAiBreakthroughTitle(cleanTitle, domain)) {
+    return true;
+  }
+
+  if (cleanTitle.length < 24) return false;
+  if (words.length < 4) return false;
+  if (cleanTitle.length < 60 && /\bv?\d+\.\d+(?:\.\d+)?\b/i.test(cleanTitle)) return false;
+
   return true;
+}
+
+interface HnAlgoliaItemChild {
+  id?: number | string;
+  author?: string | null;
+  text?: string | null;
+  deleted?: boolean;
+  dead?: boolean;
+  flagged?: boolean;
+}
+
+/**
+ * Fetches verified top-level Hacker News comments for an Algolia objectID via
+ * `https://hn.algolia.com/api/v1/items/:id` (2600ms bounded timeout).
+ * Never throws; returns `[]` on error or offline.
+ */
+export async function fetchHackerNewsTopComments(
+  objectId: string,
+  limit = 3
+): Promise<CommunityHighlight[]> {
+  const cleanId = (objectId || '').trim();
+  if (!cleanId || limit <= 0) return [];
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 2600);
+  try {
+    const response = await fetch(
+      `https://hn.algolia.com/api/v1/items/${encodeURIComponent(cleanId)}`,
+      {
+        signal: controller.signal,
+        headers: { Accept: 'application/json' }
+      }
+    );
+    if (!response.ok) return [];
+    const data = (await response.json()) as { children?: HnAlgoliaItemChild[] } | null;
+    const children = Array.isArray(data?.children) ? data.children : [];
+    const highlights: CommunityHighlight[] = [];
+
+    for (const child of children) {
+      if (highlights.length >= limit) break;
+      if (!child || typeof child !== 'object') continue;
+      if (child.deleted || child.dead || child.flagged) continue;
+
+      const author = typeof child.author === 'string' ? child.author.trim() : '';
+      if (!author || /^\[?(?:deleted|dead|flagged|removed)\]?$/i.test(author)) continue;
+
+      const cleanText = stripHtmlAndDecodeEntities(typeof child.text === 'string' ? child.text : '');
+      if (isLinkOnlyOrShortReply(cleanText)) continue;
+
+      const excerpt = trimCommentExcerptAtSentenceBoundary(cleanText, 280);
+      if (excerpt.length < 80) continue;
+
+      const commentId = child.id !== undefined && child.id !== null ? String(child.id).trim() : cleanId;
+      highlights.push({
+        author,
+        platform: 'Hacker News',
+        excerpt,
+        url: `https://news.ycombinator.com/item?id=${encodeURIComponent(commentId || cleanId)}`
+      });
+    }
+
+    return highlights;
+  } catch {
+    return [];
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
 function classifyHnEditorialTheme(title: string, domain: string): {
@@ -172,33 +337,95 @@ export function buildSubstantiveHackerNewsCopy(params: {
   points: number;
   commentsCount: number;
   storyText?: string;
+  articleLead?: string;
+  topComments?: CommunityHighlight[];
 }): { feedText: string; articleBody: string; keyInsight: string } {
   const cleanTitle = params.title.replace(/\s+/g, ' ').trim();
-  const cleanExcerpt = (params.storyText || '')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#x27;|&#39;/gi, "'")
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleanExcerpt = stripHtmlAndDecodeEntities(params.storyText || '');
+  const cleanLead = stripHtmlAndDecodeEntities(params.articleLead || '');
+  const groundedLead = cleanLead.length >= 40 ? cleanLead : cleanExcerpt;
 
-  if (cleanExcerpt.length >= 160) {
-    const trimmed = cleanExcerpt.length > 440 ? `${cleanExcerpt.slice(0, 437)}…` : cleanExcerpt;
+  const validComments = (params.topComments || []).filter(
+    (c): c is CommunityHighlight =>
+      Boolean(
+        c &&
+          typeof c.author === 'string' &&
+          c.author.trim().length > 0 &&
+          typeof c.excerpt === 'string' &&
+          c.excerpt.trim().length >= 30
+      )
+  );
+
+  const theme = classifyHnEditorialTheme(cleanTitle, params.domain);
+  const commentsSection =
+    validComments.length > 0
+      ? `\n\n### Stimmen aus der Hacker-News-Diskussion\n${validComments
+          .slice(0, 3)
+          .map(c => `- **${c.author}:** „${c.excerpt.trim()}“`)
+          .join('\n')}`
+      : '';
+
+  if (groundedLead.length >= 40 || validComments.length > 0) {
+    const primaryComment = validComments[0];
+    const secondaryComment = validComments[1];
+    let feedText = '';
+
+    if (groundedLead.length >= 160 && !primaryComment) {
+      feedText = groundedLead.length > 440 ? `${groundedLead.slice(0, 437)}…` : groundedLead;
+    } else if (groundedLead.length >= 40 && primaryComment) {
+      const leadSnippet = trimCommentExcerptAtSentenceBoundary(groundedLead, 230);
+      const commentSnippet = trimCommentExcerptAtSentenceBoundary(primaryComment.excerpt, 190);
+      feedText = `${leadSnippet} In der Hacker-News-Debatte (${params.points} Punkte, ${params.commentsCount} Kommentare) ergänzt ${primaryComment.author}: „${commentSnippet}“`;
+    } else if (groundedLead.length >= 40) {
+      feedText = `${groundedLead} Die Einordnung bei ${params.domain} zählt aktuell ${params.points} Empfehlungen und ${params.commentsCount} Diskussionsbeiträge auf Hacker News.`;
+    } else if (primaryComment) {
+      const leadCommentSnippet = trimCommentExcerptAtSentenceBoundary(primaryComment.excerpt, 240);
+      feedText = `Zu „${cleanTitle}“ (${params.domain}) ordnet ${primaryComment.author} auf Hacker News (${params.points} Punkte, ${params.commentsCount} Beiträge) ein: „${leadCommentSnippet}“`;
+      if (secondaryComment && feedText.length < 280) {
+        const secondSnippet = trimCommentExcerptAtSentenceBoundary(secondaryComment.excerpt, 150);
+        feedText = `${feedText} ${secondaryComment.author} ergänzt: „${secondSnippet}“`;
+      }
+    }
+
+    feedText = feedText.replace(/\s+/g, ' ').trim();
+    if (feedText.length < 160) {
+      feedText = `${feedText} Die Primärquelle bei ${params.domain} wird in ${params.commentsCount} Hacker-News-Beiträgen (${params.points} Punkte) technisch und praktisch geprüft.`.trim();
+    }
+
+    const leadBody =
+      groundedLead.length >= 40
+        ? groundedLead
+        : feedText;
+
+    let articleBody = `${cleanTitle}\n\n${leadBody}${commentsSection}\n\nPrimärquelle: ${params.domain} (${params.targetUrl}) • Community-Debatte: ${params.points} Punkte und ${params.commentsCount} Diskussionsbeiträge (${params.hnUrl}).`;
+    if (articleBody.length < 260) {
+      articleBody = `${articleBody}\n\nThemenfeld: ${theme.label} — Schwerpunkt auf ${theme.angle}.`;
+    }
+
+    const firstSentenceFromLead =
+      groundedLead.length >= 40
+        ? groundedLead.split(/(?<=[.!?])\s+/)[0]?.slice(0, 200)
+        : primaryComment?.excerpt.split(/(?<=[.!?])\s+/)[0]?.slice(0, 180);
+
+    const keyInsight =
+      groundedLead.length >= 40
+        ? `${params.domain}: ${firstSentenceFromLead || cleanTitle}`
+        : `${primaryComment?.author || params.domain} (HN): ${firstSentenceFromLead || cleanTitle}`;
+
     return {
-      feedText: trimmed,
-      articleBody: `${cleanTitle}\n\n${cleanExcerpt}\n\nPrimärquelle: ${params.domain} (${params.targetUrl}) • Community-Debatte: ${params.points} Punkte und ${params.commentsCount} Diskussionsbeiträge (${params.hnUrl}).`,
-      keyInsight: `${params.domain}: ${cleanExcerpt.split(/(?<=[.!?])\s+/)[0]?.slice(0, 200) || cleanTitle}`
+      feedText,
+      articleBody,
+      keyInsight
     };
   }
 
-  const theme = classifyHnEditorialTheme(cleanTitle, params.domain);
   const variant = hashStringDeterministic(`${cleanTitle}|${params.domain}|${params.points}`);
 
   const leadOptions = [
-    `Auf ${params.domain} untersucht „${cleanTitle}“ zentrale Fragen aus dem Themenfeld ${theme.label}.`,
-    `Unter der Überschrift „${cleanTitle}“ dokumentiert ${params.domain} aktuelle Beobachtungen aus ${theme.label}.`,
-    `Der Bericht bei ${params.domain} widmet sich „${cleanTitle}“ und rückt dabei ${theme.angle} in den Mittelpunkt.`,
-    `In „${cleanTitle}“ geht ${params.domain} den Hintergründen nach und beleuchtet ${theme.angle}.`
+    `Auf ${params.domain} stellt „${cleanTitle}“ konkrete Befunde und Einordnungen aus dem Bereich ${theme.label} vor.`,
+    `Unter der Überschrift „${cleanTitle}“ dokumentiert ${params.domain} aktuelle Entwicklungen aus ${theme.label}.`,
+    `Der Beitrag bei ${params.domain} widmet sich „${cleanTitle}“ mit Schwerpunkt auf ${theme.angle}.`,
+    `In „${cleanTitle}“ beschreibt ${params.domain} technische Zusammenhänge rund um ${theme.angle}.`
   ];
   const leadSentence = leadOptions[variant % leadOptions.length];
 
@@ -209,10 +436,10 @@ export function buildSubstantiveHackerNewsCopy(params: {
   ];
   const discussionSentence = discussionOptions[(variant >> 2) % discussionOptions.length];
 
-  const excerptLead = cleanExcerpt.length >= 30 ? `${cleanExcerpt} ` : '';
+  const excerptLead = cleanExcerpt.length >= 20 ? `${cleanExcerpt} ` : '';
   let feedText = `${excerptLead}${leadSentence} ${discussionSentence}`.replace(/\s+/g, ' ').trim();
   if (feedText.length < 160) {
-    feedText = `${feedText} Im Fokus stehen ${theme.angle} anhand der Primärquelle bei ${params.domain}.`.trim();
+    feedText = `${feedText} Im Blickpunkt stehen ${theme.angle} auf Basis der Quelle bei ${params.domain}.`.trim();
   }
 
   const articleBody = `${cleanTitle}\n\n${feedText}\n\nThemenfeld: ${theme.label}\nPrimärquelle: ${params.domain} (${params.targetUrl})\nFachdiskussion: ${params.points} Empfehlungen und ${params.commentsCount} Kommentare auf Hacker News (${params.hnUrl}).`;
@@ -581,7 +808,17 @@ export class ContinuousLiveNewsService {
   }
 
   /**
-   * 2. Native CORS-Open Connector: Hacker News Algolia Live Stream
+   * 2. Native CORS-Open Connector: Hacker News Top Comments via Algolia Items API
+   */
+  public static async fetchHackerNewsTopComments(
+    objectId: string,
+    limit = 3
+  ): Promise<CommunityHighlight[]> {
+    return fetchHackerNewsTopComments(objectId, limit);
+  }
+
+  /**
+   * 2b. Native CORS-Open Connector: Hacker News Algolia Live Stream
    */
   public static async fetchHackerNewsLiveJson(limit = 8): Promise<FeedItem[]> {
     try {
@@ -594,6 +831,16 @@ export class ContinuousLiveNewsService {
       const data = await response.json();
       const hits = Array.isArray(data?.hits) ? data.hits : [];
       const items: FeedItem[] = [];
+      const itemMeta: {
+        objectId: string;
+        title: string;
+        domain: string;
+        targetUrl: string;
+        hnUrl: string;
+        points: number;
+        commentsCount: number;
+        storyText?: string;
+      }[] = [];
       const topicCounts = new Map<TopicTag, number>();
       const nowIso = new Date().toISOString();
 
@@ -614,6 +861,7 @@ export class ContinuousLiveNewsService {
         const publishedAt = hit.created_at || nowIso;
         const points = typeof hit.points === 'number' ? hit.points : 0;
         const commentsCount = typeof hit.num_comments === 'number' ? hit.num_comments : 0;
+        const storyText = typeof hit.story_text === 'string' ? hit.story_text : undefined;
 
         if (!isEditorialQualityHackerNewsStory(hit.title, domain)) continue;
 
@@ -628,7 +876,7 @@ export class ContinuousLiveNewsService {
           hnUrl,
           points,
           commentsCount,
-          storyText: typeof hit.story_text === 'string' ? hit.story_text : undefined
+          storyText
         });
         topicCounts.set(primaryTopic, currentTopicCount + 1);
         const subtitle = '';
@@ -692,6 +940,48 @@ export class ContinuousLiveNewsService {
           sourceBroadcasterName: `${domain} (HN)`,
           comments: []
         });
+        itemMeta.push({
+          objectId: String(hit.objectID),
+          title: hit.title,
+          domain,
+          targetUrl,
+          hnUrl,
+          points,
+          commentsCount,
+          storyText
+        });
+      }
+
+      const topToEnrich = itemMeta.slice(0, 6);
+      if (topToEnrich.length > 0) {
+        const commentResults = await Promise.allSettled(
+          topToEnrich.map(meta => this.fetchHackerNewsTopComments(meta.objectId, 3))
+        );
+        for (let i = 0; i < commentResults.length; i++) {
+          const settled = commentResults[i];
+          if (settled.status !== 'fulfilled' || settled.value.length === 0) continue;
+          const highlights = settled.value;
+          const meta = topToEnrich[i];
+          const enrichedCopy = buildSubstantiveHackerNewsCopy({
+            title: meta.title,
+            domain: meta.domain,
+            targetUrl: meta.targetUrl,
+            hnUrl: meta.hnUrl,
+            points: meta.points,
+            commentsCount: meta.commentsCount,
+            storyText: meta.storyText,
+            topComments: highlights
+          });
+          items[i] = {
+            ...items[i],
+            feedText: enrichedCopy.feedText,
+            articleBody: enrichedCopy.articleBody,
+            body: enrichedCopy.feedText,
+            keyInsight: enrichedCopy.keyInsight,
+            wordCount: Math.max(45, enrichedCopy.articleBody.split(/\s+/).length),
+            communityHighlights: highlights
+          };
+        }
       }
 
       return items;
