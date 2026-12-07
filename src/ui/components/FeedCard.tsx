@@ -142,15 +142,6 @@ const WEB_CARD_CONTAINMENT_TEXT_STYLE: ViewStyle | undefined =
       } as unknown as ViewStyle)
     : undefined;
 
-const WEB_CARD_OFFSCREEN_CONTAINMENT_STYLE: ViewStyle | undefined =
-  Platform.OS === 'web'
-    ? ({
-        contain: 'layout style',
-        contentVisibility: 'auto',
-        containIntrinsicSize: 'auto 380px'
-      } as unknown as ViewStyle)
-    : undefined;
-
 interface TasteFeedbackBannerState {
   kind: 'up' | 'down';
   label: string;
@@ -759,8 +750,6 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     return null;
   }, [item.aiAssisted, item.sourceTrustLevel]);
 
-  const useWebOffscreenContainment = !isHero && (cardIndex ?? 0) >= 4 && !showImageLightbox;
-
   const realCommunityHighlights =
     Array.isArray(item.communityHighlights) && item.communityHighlights.length > 0
       ? item.communityHighlights.slice(0, 3)
@@ -781,9 +770,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
           borderColor: isFocused ? colors.accent : colors.borderSubtle
         },
         isHero && styles.heroCard,
-        useWebOffscreenContainment
-          ? WEB_CARD_OFFSCREEN_CONTAINMENT_STYLE
-          : hasValidImage
+        hasValidImage
           ? WEB_CARD_CONTAINMENT_IMAGE_STYLE
           : WEB_CARD_CONTAINMENT_TEXT_STYLE
       ]}

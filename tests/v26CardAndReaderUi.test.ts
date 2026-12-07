@@ -158,7 +158,7 @@ describe('Atmen v26 — Card & Reader UI (Wave 2B)', () => {
     );
   });
 
-  it('3. FeedCard.tsx renders real communityHighlights and off-screen Web contentVisibility containment', () => {
+  it('3. FeedCard.tsx renders real communityHighlights and lightweight Web CSS containment', () => {
     assert.ok(
       feedCardSrc.includes('item.communityHighlights') &&
         feedCardSrc.includes('chatbubble-ellipses-outline') &&
@@ -182,13 +182,12 @@ describe('Atmen v26 — Card & Reader UI (Wave 2B)', () => {
       'Community highlights block must display real verified voices, not simulatedReplies'
     );
 
-    // Off-screen Web containment: only when !isHero && (cardIndex ?? 0) >= 4 && !showImageLightbox
+    // Lightweight Web CSS containment: contain: 'layout style' without contentVisibility: 'auto' (prevents Firefox scroll hitching)
     assert.ok(
       feedCardSrc.includes("contain: 'layout style'") &&
-        feedCardSrc.includes("contentVisibility: 'auto'") &&
-        feedCardSrc.includes("containIntrinsicSize: 'auto 380px'") &&
-        feedCardSrc.includes('!isHero && (cardIndex ?? 0) >= 4 && !showImageLightbox'),
-      'FeedCard must apply Web off-screen contentVisibility containment only for !isHero && (cardIndex ?? 0) >= 4 && !showImageLightbox'
+        !feedCardSrc.includes("contentVisibility: 'auto'") &&
+        !feedCardSrc.includes('containIntrinsicSize'),
+      'FeedCard must apply lightweight Web CSS containment (contain: layout style) without contentVisibility: auto or containIntrinsicSize'
     );
 
     // Ensure zero ChatGPT-Dot / AI Scout Inbox code

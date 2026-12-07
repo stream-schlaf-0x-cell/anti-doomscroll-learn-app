@@ -1504,7 +1504,7 @@ export function rankBloomScrollFeed(
           challengingCount30 < targetChallCount &&
           (pos % 6 === 4 || pos % 6 === 5 || (pos >= 12 && challengingCount30 < 2))
         ) {
-          utility += 2.4;
+          utility += pos >= 22 && challengingCount30 < 2 ? 4.6 : 2.4;
         } else if (challengingCount30 > targetChallCount + 2) {
           utility -= 0.75;
         }

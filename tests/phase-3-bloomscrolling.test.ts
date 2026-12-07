@@ -24,7 +24,11 @@ import { generateHivemindStream } from '../src/core/synthesis/onTheFlyStreamServ
 
 describe('Phase 3: Bloomscrolling Engine, Native Atem Integration, Quizzes & Simplified Hub', () => {
   it('1. Feature Registry cleanly integrates 3 Phase 3 modules with default enabled', () => {
-    assert.strictEqual(FEATURE_MODULES.length, 13);
+    assert.strictEqual(FEATURE_MODULES.length, 14);
+
+    const quickTakeawaysMod = FEATURE_MODULES.find(m => m.id === 'card_quick_takeaways');
+    assert.ok(quickTakeawaysMod, 'card_quick_takeaways module must exist');
+    assert.strictEqual(quickTakeawaysMod.defaultEnabled, true);
 
     const breathingMod = FEATURE_MODULES.find(m => m.id === 'breathing_portal');
     assert.ok(breathingMod, 'breathing_portal module must exist');
@@ -38,9 +42,12 @@ describe('Phase 3: Bloomscrolling Engine, Native Atem Integration, Quizzes & Sim
     assert.ok(hivemindMod, 'hivemind_streams module must exist');
     assert.strictEqual(hivemindMod.defaultEnabled, true);
 
+    assert.strictEqual(DEFAULT_ENABLED_MODULES.card_quick_takeaways, true);
     assert.strictEqual(DEFAULT_ENABLED_MODULES.breathing_portal, true);
     assert.strictEqual(DEFAULT_ENABLED_MODULES.bloomscroll_quizzes, true);
     assert.strictEqual(DEFAULT_ENABLED_MODULES.hivemind_streams, true);
+
+    assert.strictEqual(isFeatureEnabled(DEFAULT_USER_PROFILE, 'card_quick_takeaways'), true);
 
     assert.strictEqual(isFeatureEnabled(DEFAULT_USER_PROFILE, 'breathing_portal'), true);
     assert.strictEqual(isFeatureEnabled(DEFAULT_USER_PROFILE, 'bloomscroll_quizzes'), true);
