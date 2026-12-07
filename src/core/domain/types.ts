@@ -346,6 +346,15 @@ export const FeedQuizQuestionSchema = z.object({
 });
 export type FeedQuizQuestion = z.infer<typeof FeedQuizQuestionSchema>;
 
+export const CommunityHighlightSchema = z.object({
+  author: z.string(),
+  platform: z.string(),
+  score: z.number().int().optional(),
+  excerpt: z.string(),
+  url: z.string().optional()
+});
+export type CommunityHighlight = z.infer<typeof CommunityHighlightSchema>;
+
 export const FeedItemSchema = z.object({
   id: z.string(),
   type: ContentTypeSchema,
@@ -532,7 +541,9 @@ export const FeedItemSchema = z.object({
   corroboratingSources: z.array(CorroboratingSourceSchema).optional(),
   recommendedBecauseOfTitle: z.string().optional(),
   socraticSalon: SocraticSalonPerspectivesSchema.optional(),
-  isStaticFallback: z.boolean().optional()
+  isStaticFallback: z.boolean().optional(),
+  communityHighlights: z.array(CommunityHighlightSchema).max(5).optional(),
+  cardTakeaways: z.array(z.string()).max(4).optional()
 });
 export const ArtMetaSchema = z.object({
   artist: z.string(),

@@ -14,7 +14,8 @@ export const FeatureModuleIdSchema = z.enum([
   'knowledge_graph',
   'hyperspace_3d',
   'research_automation',
-  'investigation'
+  'investigation',
+  'card_quick_takeaways'
 ]);
 export type FeatureModuleId = z.infer<typeof FeatureModuleIdSchema>;
 
@@ -131,6 +132,14 @@ export const FEATURE_MODULES: readonly FeatureModuleDefinition[] = [
     icon: 'telescope-outline',
     category: 'reflection',
     defaultEnabled: true
+  },
+  {
+    id: 'card_quick_takeaways',
+    title: 'Auf einen Blick (Experimentell)',
+    description: 'Präzise, quellengebundene Kernaussagen direkt auf der Karte einblenden, ohne den Feed zu verlassen.',
+    icon: 'list-outline',
+    category: 'reading',
+    defaultEnabled: true
   }
 ];
 
@@ -147,7 +156,8 @@ export const DEFAULT_ENABLED_MODULES: Record<FeatureModuleId, boolean> = {
   knowledge_graph: true,
   hyperspace_3d: true,
   research_automation: true,
-  investigation: true
+  investigation: true,
+  card_quick_takeaways: true
 };
 
 export function isFeatureEnabled(profile: UserProfile | undefined | null, id: FeatureModuleId): boolean {
