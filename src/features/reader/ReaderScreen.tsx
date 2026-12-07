@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import {
   View,
   Text,
@@ -32,7 +32,8 @@ import {
 import {
   enrichArticleOnDemandWithAi,
   hasSubstantiveEditorialSection,
-  buildSocraticSalonPerspectives
+  buildSocraticSalonPerspectives,
+  sanitizeCardTakeaways
 } from '../../core/enrichment/batchEnricher';
 import { ReadingTimeBadge } from '../../ui/components/ReadingTimeBadge';
 import { DeepeningCard } from '../../ui/components/DeepeningCard';
@@ -301,6 +302,27 @@ export const ReaderScreen: React.FC = () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [selectedArticle, toggleSaveItem, handleClose]);
+
+  const readerCardTakeaways = useMemo(() => {
+    if (!selectedArticle) return [];
+    const active = aiEnrichedOverride || selectedArticle;
+    const raw =
+      Array.isArray(active.cardTakeaways) && active.cardTakeaways.length > 0
+        ? active.cardTakeaways
+        : selectedArticle.cardTakeaways;
+    if (!Array.isArray(raw) || raw.length === 0) return [];
+    const sanitized = sanitizeCardTakeaways(raw, active.title);
+    if (sanitized.length > 0) return sanitized;
+    return raw
+      .filter((entry): entry is string => typeof entry === 'string')
+      .map((entry) => entry.replace(/[\p{Extended_Pictographic}\uFE0F\u200D\u20E3]/gu, '').trim())
+      .filter(
+        (entry) =>
+          entry.length > 0 &&
+          !/\b(?:einwand|einwände|gegenargument\w*|blinder\s+fleck)\b/i.test(entry)
+      )
+      .slice(0, 3);
+  }, [aiEnrichedOverride, selectedArticle]);
 
   if (!selectedArticle) {
     return (
@@ -1380,8 +1402,35 @@ export const ReaderScreen: React.FC = () => {
                 )
               )}
 
-              {/* AUF EINEN BLICK: KI-Synthese oder echte Text-Essenz (keine Schablonen, keine Wiederholung des Einstiegs) */}
-              {showAbstractBox && !hasAiAbstract && (
+              {/* AUF EINEN BLICK: Kuratierte Kernaussagen (`cardTakeaways`) oder lokale Text-Essenz */}
+              {readerCardTakeaways.length > 0 && (
+                <View style={[styles.abstractBox, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+                  <View style={styles.abstractHeaderRow}>
+                    <View style={[styles.ebeneTag, { backgroundColor: colors.surfaceSecondary }]}>
+                      <Ionicons name="list-outline" size={12} color={colors.accent} style={{ marginRight: 5 }} />
+                      <Text style={[styles.ebeneTagText, { color: colors.accent }]}>
+                        Auf einen Blick
+                      </Text>
+                    </View>
+                    <View style={[styles.synthesisTypeBadge, { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }]}>
+                      <Ionicons name="document-text-outline" size={12} color={colors.textSecondary} style={{ marginRight: 4 }} />
+                      <Text style={[styles.synthesisTypeBadgeText, { color: colors.textSecondary, fontWeight: '700' }]}>
+                        Kernaussagen
+                      </Text>
+                    </View>
+                  </View>
+                  {readerCardTakeaways.map((takeaway, idx) => (
+                    <View key={`reader-takeaway-${idx}`} style={styles.essenceRow}>
+                      <Text style={[styles.essenceBullet, { color: colors.accent }]}>•</Text>
+                      <Text style={[styles.abstractText, styles.essenceText, { color: colors.textSecondary }]}>
+                        {takeaway}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              )}
+
+              {readerCardTakeaways.length === 0 && showAbstractBox && !hasAiAbstract && (
                 <View style={[styles.abstractBox, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
                   <View style={styles.abstractHeaderRow}>
                     <View style={[styles.ebeneTag, { backgroundColor: colors.surfaceSecondary }]}>
@@ -1590,6 +1639,70 @@ export const ReaderScreen: React.FC = () => {
                     Vollständigen Originalartikel bei {publisherDisplay} lesen ↗
                   </Text>
                 </TouchableOpacity>
+              )}
+
+              {/* VERIFIZIERTE STIMMEN AUS DER DISKUSSION (`communityHighlights`) */}
+              {selectedArticle.communityHighlights && selectedArticle.communityHighlights.length > 0 && (
+                <View style={[styles.discussionBox, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
+                  <View style={styles.discussionHeaderRow}>
+                    <Ionicons name="chatbubble-ellipses-outline" size={17} color={colors.accent} style={{ marginRight: 8, marginTop: 2 }} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.discussionTitle, { color: colors.textPrimary }]}>
+                        Ausgewählte Stimmen aus der Diskussion
+                      </Text>
+                      <Text style={[styles.discussionSubtitle, { color: colors.textMuted }]}>
+                        Verifizierte Originalkommentare aus der externen Community-Diskussion
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.commentsList}>
+                    {selectedArticle.communityHighlights.map((highlight, idx) => {
+                      const highlightUrl = highlight.url || selectedArticle.externalCommunityScore?.discussionUrl;
+                      return (
+                        <View
+                          key={`community-highlight-${idx}`}
+                          style={[styles.commentCard, { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }]}
+                        >
+                          <View style={styles.commentHeader}>
+                            <View style={styles.commentAuthorRow}>
+                              <Text style={[styles.commentAuthor, { color: colors.textPrimary }]}>
+                                {highlight.author}
+                              </Text>
+                              <View style={[styles.commentBadge, { backgroundColor: colors.accentSubtle }]}>
+                                <Text style={[styles.commentBadgeText, { color: colors.accent }]}>
+                                  {highlight.platform}
+                                </Text>
+                              </View>
+                            </View>
+                            {typeof highlight.score === 'number' && highlight.score > 0 && (
+                              <Text style={[styles.commentScore, { color: colors.textMuted }]}>
+                                {highlight.score} Punkte
+                              </Text>
+                            )}
+                          </View>
+                          <Text style={[styles.commentText, { color: colors.textSecondary }]}>
+                            {highlight.excerpt}
+                          </Text>
+                          {highlightUrl && (
+                            <TouchableOpacity
+                              activeOpacity={0.8}
+                              onPress={() => handleOpenSource(highlightUrl)}
+                              style={styles.communityHighlightSourceBtn}
+                              accessibilityRole="link"
+                              accessibilityLabel={`Originalkommentar auf ${highlight.platform} öffnen`}
+                            >
+                              <Ionicons name="open-outline" size={12} color={colors.accent} style={{ marginRight: 4 }} />
+                              <Text style={[styles.communityHighlightSourceText, { color: colors.accent }]}>
+                                Originalkommentar öffnen
+                              </Text>
+                            </TouchableOpacity>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
               )}
 
               {/* 5. INTERAKTIVER WISSEN-CHECK / REFLEXIONS-QUIZ (IMMER OFFEN DIREKT UNTER DEM ARTIKEL) */}
@@ -3559,5 +3672,15 @@ const styles = StyleSheet.create({
     color: '#FFFFFF',
     fontSize: 14,
     fontStyle: 'italic'
+  },
+  communityHighlightSourceBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    marginTop: 8
+  },
+  communityHighlightSourceText: {
+    fontSize: 12,
+    fontWeight: '700'
   }
 });

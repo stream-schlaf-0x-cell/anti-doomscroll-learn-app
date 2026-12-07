@@ -8,7 +8,8 @@ import {
   Image,
   Modal,
   ScrollView,
-  Platform
+  Platform,
+  ActivityIndicator
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { ScoredFeedItem, areFeedCardPropsEqual, formatPersonalVoteLabel } from '../../core/domain/ranking';
@@ -18,7 +19,12 @@ import {
   TOPIC_SPACE_MAP,
   TopicTag
 } from '../../core/domain/types';
-import { getCardRenderableText, stripSyntheticFillerSentences } from '../../core/enrichment/batchEnricher';
+import {
+  getCardRenderableText,
+  stripSyntheticFillerSentences,
+  generateReliableCardTakeaways,
+  ReliableCardTakeawaysResult
+} from '../../core/enrichment/batchEnricher';
 import {
   buildYouTubeNoCookieEmbedUrl,
   extractInlineYoutubeVideoId,
@@ -107,6 +113,8 @@ export interface FeedCardProps {
   isEagerImage?: boolean;
   isFocused?: boolean;
   isExpanded?: boolean;
+  cardIndex?: number;
+  enableQuickTakeaways?: boolean;
   cardWidth?: number;
   viewportWidth?: number;
   onToggleKurzCheck?(itemId?: string): void;
@@ -131,6 +139,15 @@ const WEB_CARD_CONTAINMENT_TEXT_STYLE: ViewStyle | undefined =
   Platform.OS === 'web'
     ? ({
         contain: 'layout style'
+      } as unknown as ViewStyle)
+    : undefined;
+
+const WEB_CARD_OFFSCREEN_CONTAINMENT_STYLE: ViewStyle | undefined =
+  Platform.OS === 'web'
+    ? ({
+        contain: 'layout style',
+        contentVisibility: 'auto',
+        containIntrinsicSize: 'auto 380px'
       } as unknown as ViewStyle)
     : undefined;
 
@@ -207,8 +224,12 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
   isHero = false,
   isEagerImage = false,
   isFocused = false,
+  isExpanded = false,
+  cardIndex,
+  enableQuickTakeaways = true,
   cardWidth,
   viewportWidth,
+  onToggleKurzCheck,
   onInvestigateTopic,
   onDismissItem,
   onOpenHivemindTrack,
@@ -239,6 +260,10 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
   const [usedFallbackUrl, setUsedFallbackUrl] = useState(false);
   const [showImageLightbox, setShowImageLightbox] = useState(false);
   const [showSimulatedReplies, setShowSimulatedReplies] = useState(false);
+  const [localTakeawaysExpanded, setLocalTakeawaysExpanded] = useState<boolean>(Boolean(isExpanded));
+  const [takeawaysResult, setTakeawaysResult] = useState<ReliableCardTakeawaysResult | null>(null);
+  const [isLoadingTakeaways, setIsLoadingTakeaways] = useState<boolean>(false);
+  const [showCommunityHighlights, setShowCommunityHighlights] = useState<boolean>(false);
   const [markedHivemindDone, setMarkedHivemindDone] = useState<boolean>(Boolean(resolvedStepCompleted));
   const [dynamicTrackProgress, setDynamicTrackProgress] = useState<number | undefined>(resolvedTrackProgress);
   const [tasteFeedbackBanner, setTasteFeedbackBanner] = useState<TasteFeedbackBannerState | null>(null);
@@ -313,6 +338,65 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     setUseContainedFallbackFit(false);
     setUsedFallbackUrl(false);
   }, [item.imageUrl, item.artMeta?.highResImageUrl, item.id]);
+
+  const cardTakeawaysCount = item.cardTakeaways?.length ?? 0;
+
+  useEffect(() => {
+    setLocalTakeawaysExpanded(Boolean(isExpanded));
+  }, [item.id, isExpanded]);
+
+  useEffect(() => {
+    setShowCommunityHighlights(false);
+  }, [item.id]);
+
+  useEffect(() => {
+    setTakeawaysResult(null);
+    setIsLoadingTakeaways(false);
+  }, [item.id, cardTakeawaysCount]);
+
+  const isQuickTakeawaysExpanded =
+    enableQuickTakeaways && (onToggleKurzCheck ? Boolean(isExpanded) : localTakeawaysExpanded);
+
+  useEffect(() => {
+    if (!isQuickTakeawaysExpanded || takeawaysResult) return;
+
+    let isMounted = true;
+    const hasImmediateTakeaways =
+      Array.isArray(item.cardTakeaways) && item.cardTakeaways.length >= 2;
+    if (!hasImmediateTakeaways) {
+      setIsLoadingTakeaways(true);
+    }
+
+    void generateReliableCardTakeaways(item)
+      .then((result) => {
+        if (!isMounted) return;
+        setTakeawaysResult(result);
+        setIsLoadingTakeaways(false);
+      })
+      .catch(() => {
+        if (!isMounted) return;
+        setTakeawaysResult({
+          points: [],
+          source: 'insufficient',
+          notice:
+            'Für diesen Beitrag liegt nur eine kurze Vorschau vor — öffne den Artikel für mehr Tiefe.'
+        });
+        setIsLoadingTakeaways(false);
+      });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [isQuickTakeawaysExpanded, item, takeawaysResult]);
+
+  const handleToggleQuickTakeaways = () => {
+    if (onToggleKurzCheck) {
+      onToggleKurzCheck(item.id);
+    } else {
+      setLocalTakeawaysExpanded(prev => !prev);
+    }
+    RecursiveLearningEngine.recordAttentionEngagement(item);
+  };
 
   // Web Escape key listener to exit fullscreen lightbox effortlessly
   useEffect(() => {
@@ -675,6 +759,19 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     return null;
   }, [item.aiAssisted, item.sourceTrustLevel]);
 
+  const useWebOffscreenContainment = !isHero && (cardIndex ?? 0) >= 4 && !showImageLightbox;
+
+  const realCommunityHighlights =
+    Array.isArray(item.communityHighlights) && item.communityHighlights.length > 0
+      ? item.communityHighlights.slice(0, 3)
+      : null;
+
+  const communityHighlightsChipLabel = realCommunityHighlights
+    ? `${item.externalCommunityScore?.platform || realCommunityHighlights[0].platform}${
+        item.externalCommunityScore?.points ? ` · ${item.externalCommunityScore.points} Punkte` : ''
+      } · ${item.communityHighlights!.length} Top-Kommentare`
+    : '';
+
   return (
     <View
       style={[
@@ -684,7 +781,11 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
           borderColor: isFocused ? colors.accent : colors.borderSubtle
         },
         isHero && styles.heroCard,
-        hasValidImage ? WEB_CARD_CONTAINMENT_IMAGE_STYLE : WEB_CARD_CONTAINMENT_TEXT_STYLE
+        useWebOffscreenContainment
+          ? WEB_CARD_OFFSCREEN_CONTAINMENT_STYLE
+          : hasValidImage
+          ? WEB_CARD_CONTAINMENT_IMAGE_STYLE
+          : WEB_CARD_CONTAINMENT_TEXT_STYLE
       ]}
     >
       {/* 1. SINGLE-LINE REDDIT HEADER: [c/space] (flexShrink: 0) • Publisher • Time */}
@@ -1353,6 +1454,207 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
       )}
 
       {matchedMusicTrack && enableSoundGrounding && <MusicTrackCard track={matchedMusicTrack} />}
+
+      {/* 7b. EXPERIMENTAL "AUF EINEN BLICK" & REAL TOP COMMENTS TOGGLES */}
+      {(enableQuickTakeaways || realCommunityHighlights) && (
+        <View style={styles.cardUtilityChipRow}>
+          {enableQuickTakeaways && (
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={handleToggleQuickTakeaways}
+              style={[
+                styles.utilityToggleChip,
+                {
+                  backgroundColor: isQuickTakeawaysExpanded ? colors.accentSubtle : colors.surfaceSecondary,
+                  borderColor: isQuickTakeawaysExpanded ? colors.accent : colors.borderSubtle
+                }
+              ]}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: isQuickTakeawaysExpanded }}
+              accessibilityLabel={
+                isQuickTakeawaysExpanded ? 'Auf einen Blick schließen' : 'Auf einen Blick öffnen'
+              }
+            >
+              <Ionicons
+                name={isQuickTakeawaysExpanded ? 'chevron-up' : 'list-outline'}
+                size={13}
+                color={isQuickTakeawaysExpanded ? colors.accent : colors.textSecondary}
+                style={{ marginRight: 5 }}
+              />
+              <Text
+                style={[
+                  styles.utilityToggleChipText,
+                  { color: isQuickTakeawaysExpanded ? colors.accent : colors.textPrimary }
+                ]}
+                numberOfLines={1}
+              >
+                {isQuickTakeawaysExpanded ? 'Schließen' : 'Auf einen Blick'}
+              </Text>
+            </TouchableOpacity>
+          )}
+
+          {realCommunityHighlights && (
+            <TouchableOpacity
+              activeOpacity={0.82}
+              onPress={() => setShowCommunityHighlights(prev => !prev)}
+              style={[
+                styles.utilityToggleChip,
+                {
+                  backgroundColor: showCommunityHighlights ? colors.accentSubtle : colors.surfaceSecondary,
+                  borderColor: showCommunityHighlights ? colors.accent : colors.borderSubtle
+                }
+              ]}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showCommunityHighlights }}
+              accessibilityLabel={communityHighlightsChipLabel}
+            >
+              <Ionicons
+                name="chatbubble-ellipses-outline"
+                size={13}
+                color={showCommunityHighlights ? colors.accent : colors.textSecondary}
+                style={{ marginRight: 5 }}
+              />
+              <Text
+                style={[
+                  styles.utilityToggleChipText,
+                  { color: showCommunityHighlights ? colors.accent : colors.textSecondary }
+                ]}
+                numberOfLines={1}
+              >
+                {communityHighlightsChipLabel}
+              </Text>
+              <Ionicons
+                name={showCommunityHighlights ? 'chevron-up' : 'chevron-down'}
+                size={12}
+                color={showCommunityHighlights ? colors.accent : colors.textMuted}
+                style={{ marginLeft: 4 }}
+              />
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
+
+      {isQuickTakeawaysExpanded && (
+        <View
+          style={[
+            styles.kurzCheckBox,
+            { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }
+          ]}
+        >
+          <View style={styles.kurzCheckHeader}>
+            <View style={styles.kurzCheckHeaderLeft}>
+              <Ionicons name="list-outline" size={14} color={colors.accent} style={{ marginRight: 6 }} />
+              <Text style={[styles.kurzCheckHeaderTitle, { color: colors.accent }]}>
+                Auf einen Blick · Experimentell
+              </Text>
+            </View>
+          </View>
+
+          {isLoadingTakeaways && !takeawaysResult ? (
+            <View style={styles.takeawaysLoadingRow}>
+              <ActivityIndicator size="small" color={colors.accent} style={{ marginRight: 8 }} />
+              <Text style={[styles.kurzCheckText, { color: colors.textSecondary }]}>
+                Kernaussagen werden geprüft…
+              </Text>
+            </View>
+          ) : takeawaysResult && takeawaysResult.points.length > 0 ? (
+            <View style={styles.takeawaysList}>
+              {takeawaysResult.points.map((point, idx) => (
+                <View key={`${item.id}-takeaway-${idx}`} style={styles.takeawayBulletRow}>
+                  <Text style={[styles.takeawayBulletDot, { color: colors.accent }]}>•</Text>
+                  <Text style={[styles.kurzCheckText, styles.takeawayBulletText, { color: colors.textPrimary }]}>
+                    {point}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ) : takeawaysResult?.source === 'insufficient' || takeawaysResult?.notice ? (
+            <Text style={[styles.kurzCheckText, { color: colors.textSecondary }]}>
+              {takeawaysResult.notice ||
+                'Für diesen Beitrag liegt nur eine kurze Vorschau vor — öffne den Artikel für mehr Tiefe.'}
+            </Text>
+          ) : null}
+
+          <View style={styles.kurzCheckFooterRow}>
+            <TouchableOpacity
+              onPress={handleCardPress}
+              style={[
+                styles.quietReaderBtn,
+                { backgroundColor: colors.surface, borderColor: colors.borderSubtle }
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Im Reader lesen"
+            >
+              <Ionicons name="book-outline" size={13} color={colors.accent} style={{ marginRight: 5 }} />
+              <Text style={[styles.quietReaderBtnText, { color: colors.accent }]}>
+                Im Reader lesen
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {showCommunityHighlights && realCommunityHighlights && (
+        <View
+          style={[
+            styles.communityHighlightsBox,
+            { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }
+          ]}
+        >
+          <View style={styles.communityHighlightsHeader}>
+            <Ionicons name="chatbubble-ellipses-outline" size={13} color={colors.accent} style={{ marginRight: 6 }} />
+            <Text style={[styles.communityHighlightsTitle, { color: colors.textPrimary }]}>
+              Verifizierte Stimmen aus der Original-Diskussion
+            </Text>
+          </View>
+
+          {realCommunityHighlights.map((highlight, hIdx) => {
+            const highlightUrl = highlight.url || item.externalCommunityScore?.discussionUrl;
+            return (
+              <View
+                key={`${item.id}-highlight-${hIdx}`}
+                style={[
+                  styles.communityHighlightItem,
+                  { backgroundColor: colors.surface, borderColor: colors.borderSubtle }
+                ]}
+              >
+                <View style={styles.communityHighlightMetaRow}>
+                  <Text style={[styles.communityHighlightAuthor, { color: colors.textPrimary }]} numberOfLines={1}>
+                    {highlight.author}
+                  </Text>
+                  <View style={[styles.communityHighlightPlatformPill, { backgroundColor: colors.accentSubtle }]}>
+                    <Text style={[styles.communityHighlightPlatformText, { color: colors.accent }]} numberOfLines={1}>
+                      {highlight.platform}
+                    </Text>
+                  </View>
+                  {typeof highlight.score === 'number' && highlight.score > 0 && (
+                    <Text style={[styles.communityHighlightScore, { color: colors.textMuted }]}>
+                      {highlight.score} Punkte
+                    </Text>
+                  )}
+                </View>
+                <Text style={[styles.communityHighlightExcerpt, { color: colors.textSecondary }]}>
+                  {highlight.excerpt}
+                </Text>
+                {highlightUrl && (
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => openExternalInBrowser(highlightUrl)}
+                    style={styles.communityHighlightLinkBtn}
+                    accessibilityRole="link"
+                    accessibilityLabel={`Originalkommentar von ${highlight.author} öffnen`}
+                  >
+                    <Ionicons name="open-outline" size={12} color={colors.accent} style={{ marginRight: 4 }} />
+                    <Text style={[styles.communityHighlightLinkText, { color: colors.accent }]}>
+                      Originalkommentar öffnen
+                    </Text>
+                  </TouchableOpacity>
+                )}
+              </View>
+            );
+          })}
+        </View>
+      )}
 
       {/* 8. READING PROGRESS BAR (When partially read) */}
       {progress > 0 && !isCompleted && (
@@ -2099,13 +2401,37 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: 6
+    marginBottom: 8
+  },
+  kurzCheckHeaderLeft: {
+    flexDirection: 'row',
+    alignItems: 'center'
   },
   kurzCheckHeaderTitle: {
-    fontSize: 11.5,
-    fontWeight: '800',
-    letterSpacing: 0.3,
-    textTransform: 'uppercase'
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.2
+  },
+  takeawaysLoadingRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 4
+  },
+  takeawaysList: {
+    gap: 6
+  },
+  takeawayBulletRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start'
+  },
+  takeawayBulletDot: {
+    fontSize: 14,
+    fontWeight: '700',
+    lineHeight: 19,
+    marginRight: 7
+  },
+  takeawayBulletText: {
+    flex: 1
   },
   kurzCheckSection: {
     marginTop: 6
@@ -2124,17 +2450,100 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginTop: 10
   },
-  tieferGrabenBtn: {
+  quietReaderBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    borderRadius: radius.pill
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    borderWidth: 1
   },
-  tieferGrabenBtnText: {
-    color: '#FFFFFF',
+  quietReaderBtnText: {
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  cardUtilityChipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10
+  },
+  utilityToggleChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: radius.pill,
+    borderWidth: 1,
+    maxWidth: '100%'
+  },
+  utilityToggleChipText: {
+    fontSize: 12,
+    fontWeight: '600',
+    flexShrink: 1
+  },
+  communityHighlightsBox: {
+    borderRadius: radius.md,
+    borderWidth: 1,
+    padding: spacing.md,
+    marginTop: 2,
+    marginBottom: 10,
+    gap: 8
+  },
+  communityHighlightsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center'
+  },
+  communityHighlightsTitle: {
     fontSize: 12,
     fontWeight: '700'
+  },
+  communityHighlightItem: {
+    borderRadius: radius.sm,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 4
+  },
+  communityHighlightMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6
+  },
+  communityHighlightAuthor: {
+    fontSize: 12,
+    fontWeight: '700',
+    maxWidth: 180
+  },
+  communityHighlightPlatformPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: radius.xs
+  },
+  communityHighlightPlatformText: {
+    fontSize: 10.5,
+    fontWeight: '700'
+  },
+  communityHighlightScore: {
+    fontSize: 11,
+    fontWeight: '600',
+    marginLeft: 'auto'
+  },
+  communityHighlightExcerpt: {
+    fontSize: 12.5,
+    lineHeight: 18
+  },
+  communityHighlightLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    marginTop: 2
+  },
+  communityHighlightLinkText: {
+    fontSize: 11.5,
+    fontWeight: '600'
   },
   composerContainer: {
     borderRadius: radius.md,
