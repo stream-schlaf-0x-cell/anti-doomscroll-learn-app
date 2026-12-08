@@ -15,7 +15,8 @@ export const FeatureModuleIdSchema = z.enum([
   'hyperspace_3d',
   'research_automation',
   'investigation',
-  'card_quick_takeaways'
+  'card_quick_takeaways',
+  'gemini_scout'
 ]);
 export type FeatureModuleId = z.infer<typeof FeatureModuleIdSchema>;
 
@@ -140,6 +141,14 @@ export const FEATURE_MODULES: readonly FeatureModuleDefinition[] = [
     icon: 'list-outline',
     category: 'reading',
     defaultEnabled: true
+  },
+  {
+    id: 'gemini_scout',
+    title: 'Autonomer Lern-Scout (Experimentell)',
+    description: 'Sucht per geplanter Gemini-Websuche gezielt nach tiefgründigen Primärquellen, Mechanismen und Essays passend zu deinen Interessen.',
+    icon: 'compass-outline',
+    category: 'discovery',
+    defaultEnabled: true
   }
 ];
 
@@ -157,7 +166,8 @@ export const DEFAULT_ENABLED_MODULES: Record<FeatureModuleId, boolean> = {
   hyperspace_3d: true,
   research_automation: true,
   investigation: true,
-  card_quick_takeaways: true
+  card_quick_takeaways: true,
+  gemini_scout: true
 };
 
 export function isFeatureEnabled(profile: UserProfile | undefined | null, id: FeatureModuleId): boolean {

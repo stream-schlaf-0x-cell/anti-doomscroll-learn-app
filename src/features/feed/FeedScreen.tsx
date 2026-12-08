@@ -50,6 +50,8 @@ import { FeedOperationBanner } from '../../ui/components/FeedOperationBanner';
 import { FeedHorizonBar } from '../../ui/components/FeedHorizonBar';
 import { FeedChannelBanner } from '../../ui/components/FeedChannelBanner';
 import { AiOverviewCard } from '../../ui/components/AiOverviewCard';
+import { GeminiScoutCard } from '../../ui/components/GeminiScoutCard';
+import { runGeminiLearningScout } from '../../core/scout/geminiScoutService';
 import { FeedOperationResult, defaultFeedOperationManager } from '../../core/feed/FeedOperationManager';
 import { RecursiveLearningEngine } from '../../core/recommendations/recursiveLearningEngine';
 import {
@@ -263,6 +265,7 @@ export const FeedScreen: React.FC = () => {
     dailyEdition,
     discoveryItems,
     openWebItems,
+    savedArticles,
     historyItems,
     historySortOrder,
     setHistorySortOrder,
@@ -301,6 +304,15 @@ export const FeedScreen: React.FC = () => {
   const feedCardWidth = isDesktop ? Math.min(width - 340, 740) : Math.min(width - 24, 740);
   const soundGroundingEnabled = isFeatureEnabled(profile, 'sound_grounding');
   const quickTakeawaysEnabled = isFeatureEnabled(profile, 'card_quick_takeaways');
+  const geminiScoutEnabled = isFeatureEnabled(profile, 'gemini_scout');
+  const [isRunningScoutOnDemand, setIsRunningScoutOnDemand] = useState<boolean>(false);
+  const [scoutStatusMessage, setScoutStatusMessage] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    if (!geminiScoutEnabled && selectedFilter.toLowerCase() === 'c/scout') {
+      setSelectedFilter('all');
+    }
+  }, [geminiScoutEnabled, selectedFilter, setSelectedFilter]);
 
   const [sortMode, setSortMode] = useState<FeedSortMode>('for_you');
   const [uiSortMode, setUiSortMode] = useState<FeedSortMode>(sortMode);
@@ -824,6 +836,12 @@ export const FeedScreen: React.FC = () => {
   }, [selectedFilter, subchannels]);
 
   const matchesSelectedSpace = useCallback((item: FeedItem): boolean => {
+    if (!geminiScoutEnabled && item.scoutMeta) {
+      return false;
+    }
+    if (selectedFilter.toLowerCase() === 'c/scout') {
+      return geminiScoutEnabled && Boolean(item.scoutMeta);
+    }
     if (selectedFilter === 'all' || !selectedSpaceContext) {
       // Subchannel Priority: 'channel_only' spaces only appear when explicitly opened
       const itemSpace = resolveItemSpaceHandle(item);
@@ -849,7 +867,7 @@ export const FeedScreen: React.FC = () => {
     // Pure topic filter (no channel handle)
     const topicFilter = (activeTopic || selectedFilter) as TopicTag;
     return item.primaryTopic === topicFilter || item.topics.includes(topicFilter);
-  }, [selectedFilter, selectedSpaceContext, activeTopic, subchannels]);
+  }, [selectedFilter, selectedSpaceContext, activeTopic, subchannels, geminiScoutEnabled]);
 
   // Context-accurate pending changes: only count genuine post-boot inserted items matching current space and search query
   React.useEffect(() => defaultFeedOperationManager.subscribe(result => {
@@ -1449,6 +1467,7 @@ export const FeedScreen: React.FC = () => {
     const bySpaceHandle = new Map<string, typeof allEntries>();
 
     for (const raw of rawCombined) {
+      if (!geminiScoutEnabled && raw.scoutMeta) continue;
       if (dismissedSet.has(raw.id)) continue;
       if (seen.has(raw.id)) continue;
       const canon = raw.canonicalUrl?.toLowerCase().trim().replace(/\/+$/, '');
@@ -1476,10 +1495,18 @@ export const FeedScreen: React.FC = () => {
           bySpaceHandle.set(cached.resolvedSpace, [entry]);
         }
       }
+      if (geminiScoutEnabled && raw.scoutMeta) {
+        const scoutList = bySpaceHandle.get('c/scout');
+        if (scoutList) {
+          scoutList.push(entry);
+        } else {
+          bySpaceHandle.set('c/scout', [entry]);
+        }
+      }
     }
 
     return { allEntries, bySpaceHandle };
-  }, [dailyEdition, scoredOpenWebItems, discoveryItems, scoredLiveItems, dismissedSet, rankingProfile, getCachedSanitizedEntry, getCachedScoredItem]);
+  }, [dailyEdition, scoredOpenWebItems, discoveryItems, scoredLiveItems, dismissedSet, rankingProfile, getCachedSanitizedEntry, getCachedScoredItem, geminiScoutEnabled]);
 
   // Combined endless stream with O(1) Space Lookup, Always-On "Frisch kuratiert" Quality Gate & Sliding-Window Bloom-Ranking
   const latestInfiniteInterleavedBase = useMemo(() => {
@@ -2941,6 +2968,47 @@ export const FeedScreen: React.FC = () => {
           Lernen (Hivemind)
         </Text>
       </TouchableOpacity>
+
+      {geminiScoutEnabled && (
+        <TouchableOpacity
+          onPress={() => handleFilterChange('c/scout')}
+          style={[
+            styles.spacePill,
+            {
+              backgroundColor:
+                selectedFilter.toLowerCase() === 'c/scout'
+                  ? colors.accent
+                  : colors.surfaceSecondary,
+              borderColor:
+                selectedFilter.toLowerCase() === 'c/scout'
+                  ? colors.accent
+                  : colors.borderSubtle
+            }
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel="Autonomer Lern-Scout öffnen"
+        >
+          <Ionicons
+            name="compass-outline"
+            size={13}
+            color={selectedFilter.toLowerCase() === 'c/scout' ? '#FFFFFF' : colors.accent}
+            style={{ marginRight: 5 }}
+          />
+          <Text
+            style={[
+              styles.spacePillText,
+              {
+                color:
+                  selectedFilter.toLowerCase() === 'c/scout'
+                    ? '#FFFFFF'
+                    : colors.textPrimary
+              }
+            ]}
+          >
+            Lern-Scout
+          </Text>
+        </TouchableOpacity>
+      )}
     </ScrollView>
   );
 
@@ -3396,7 +3464,7 @@ export const FeedScreen: React.FC = () => {
   const feedListHeaderElement = (
               <>
             {/* Global Active Space / Channel Header (Clean Subchannel Header + Single Flourish Button) */}
-            {selectedFilter !== 'all' && (
+            {selectedFilter !== 'all' && selectedFilter.toLowerCase() !== 'c/scout' && (
               <FeedChannelBanner
                 selectedFilter={selectedFilter}
                 activeSpace={activeSpace}
@@ -3407,6 +3475,70 @@ export const FeedScreen: React.FC = () => {
                 onEditChannel={handleEditChannelFromBanner}
                 onResetFilter={handleResetFilterFromBanner}
                 colors={colors}
+              />
+            )}
+
+            {geminiScoutEnabled && selectedFilter.toLowerCase() === 'c/scout' && (
+              <GeminiScoutCard
+                profile={profile}
+                savedArticles={savedArticles}
+                interactions={interactions}
+                scoutItemCount={renderedInfiniteItems.length}
+                isRunningOnDemand={isRunningScoutOnDemand}
+                statusMessage={scoutStatusMessage}
+                colors={colors}
+                defaultExpanded={true}
+                onDirectiveSaved={() => scheduleCloudSyncPush()}
+                onResetFilter={handleResetFilterFromBanner}
+                onRunNow={customDirective => {
+                  if (isRunningScoutOnDemand) return;
+                  setIsRunningScoutOnDemand(true);
+                  setScoutStatusMessage(null);
+                  void (async () => {
+                    try {
+                      const creds = await loadAiCredentials().catch(() => undefined);
+                      const existingPool = feedRepository.getAllItems ? feedRepository.getAllItems() : [];
+                      const res = await runGeminiLearningScout({
+                        profile,
+                        savedArticles,
+                        interactions,
+                        existingItems: existingPool,
+                        customDirective,
+                        credentials: creds
+                      });
+                      if (res.missionsAttempted === 0) {
+                        setScoutStatusMessage(
+                          'Kein lokaler Gemini-Schlüssel hinterlegt. Geplante Hintergrundläufe bleiben aktiv; für eine sofortige Suche auf diesem Gerät kannst du in den Einstellungen einen Gemini-Schlüssel eintragen.'
+                        );
+                        return;
+                      }
+                      if (res.items.length > 0 && feedRepository.addItems) {
+                        feedRepository.addItems(res.items, {
+                          operationType: 'manual_refresh',
+                          pinInserted: true
+                        });
+                        lockedTopItemIdsRef.current = null;
+                        hasCommittedInitialViewportRef.current = false;
+                        hasUnlockedFallbackOnceRef.current = false;
+                        committedSessionIdsRef.current.clear();
+                        sessionFrozenRenderedRef.current = [];
+                        frozenRenderedFreshRef.current = [];
+                        await recomputeFeed();
+                        setScoutStatusMessage(
+                          `${res.items.length} überprüfte ${res.items.length === 1 ? 'Quelle' : 'Quellen'} gefunden und ergänzt.`
+                        );
+                      } else {
+                        setScoutStatusMessage(
+                          'In diesem Lauf wurden keine neuen, zweifelsfrei verifizierbaren Primärquellen gefunden.'
+                        );
+                      }
+                    } catch {
+                      setScoutStatusMessage('Die Suche konnte gerade nicht abgeschlossen werden.');
+                    } finally {
+                      setIsRunningScoutOnDemand(false);
+                    }
+                  })();
+                }}
               />
             )}
 
@@ -3998,7 +4130,7 @@ export const FeedScreen: React.FC = () => {
                           )}
                         </View>
                       </View>
-                    ) : subchannels.find(s => s.handle.toLowerCase() === selectedFilter.toLowerCase() && s.isCustom) ? (
+                    ) : selectedFilter.toLowerCase() === 'c/scout' ? null : subchannels.find(s => s.handle.toLowerCase() === selectedFilter.toLowerCase() && s.isCustom) ? (
                       renderEmptyCustomSpaceCard(subchannels.find(s => s.handle.toLowerCase() === selectedFilter.toLowerCase() && s.isCustom)!)
                     ) : (
                       <View style={[styles.emptyPocketCard, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>

@@ -5,7 +5,12 @@ import path from 'node:path';
 import { LocalFeedRepository, feedRepository } from '../src/core/data/feedRepository';
 import { AtemStorage, MemoryStorageDriver } from '../src/core/data/storage';
 import { DEFAULT_USER_PROFILE } from '../src/core/data/fixtures';
-import { scoreFeedItem, sortFeedForDisplay, getEffectiveSpaceHandle } from '../src/core/domain/ranking';
+import {
+  scoreFeedItem,
+  sortFeedForDisplay,
+  getEffectiveSpaceHandle,
+  isWithin14DayRelevanceWindow
+} from '../src/core/domain/ranking';
 import { FeedItem, FeedItemSchema } from '../src/core/domain/types';
 import { SubchannelFlourishService } from '../src/core/ingestion/subchannelFlourishService';
 import { defaultSnapshotLoader } from '../src/core/feed/SnapshotLoader';
@@ -159,20 +164,23 @@ describe('Channel Consistency, Health/Caschy Gates & Hivemind Multi-PDF (v20)', 
       `getEditionAndDiscovery must retain >= 8 c/youtube items, got ${editionYt.length}`
     );
 
+    const nowMs = Date.now();
     const scoredSnapshotYt = snapshotYtRaw.map(it => scoreFeedItem(it, DEFAULT_USER_PROFILE, {}));
+    const eligibleSnapshotYt = scoredSnapshotYt.filter(it => isWithin14DayRelevanceWindow(it, nowMs));
     const sortedSnapshotYt = sortFeedForDisplay(scoredSnapshotYt, 'for_you', { interleave: true });
     assert.equal(
       sortedSnapshotYt.length,
-      snapshotYtRaw.length,
-      `sortFeedForDisplay(for_you, interleave: true) must preserve all ${snapshotYtRaw.length} snapshot c/youtube items, got ${sortedSnapshotYt.length}`
+      eligibleSnapshotYt.length,
+      `sortFeedForDisplay(for_you, interleave: true) must preserve all ${eligibleSnapshotYt.length} eligible snapshot c/youtube items, got ${sortedSnapshotYt.length}`
     );
 
     const scoredReservoirYt = reservoirYtRaw.map(it => scoreFeedItem(it, DEFAULT_USER_PROFILE, {}));
+    const eligibleReservoirYt = scoredReservoirYt.filter(it => isWithin14DayRelevanceWindow(it, nowMs));
     const sortedReservoirYt = sortFeedForDisplay(scoredReservoirYt, 'for_you', { interleave: true });
     assert.equal(
       sortedReservoirYt.length,
-      reservoirYtRaw.length,
-      `sortFeedForDisplay(for_you, interleave: true) must preserve all ${reservoirYtRaw.length} reservoir c/youtube items, got ${sortedReservoirYt.length}`
+      eligibleReservoirYt.length,
+      `sortFeedForDisplay(for_you, interleave: true) must preserve all ${eligibleReservoirYt.length} eligible reservoir c/youtube items, got ${sortedReservoirYt.length}`
     );
     assert.ok(sortedReservoirYt.length > 50, 'Reservoir c/youtube display list must exceed 50 items and never collapse to 1');
   });

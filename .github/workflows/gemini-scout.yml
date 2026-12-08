@@ -1,0 +1,118 @@
+name: Scheduled Gemini Learning Scout (Experimental)
+
+on:
+  schedule:
+    # Runs daily at 05:30 CET (Europe/Berlin, UTC+1) -> 04:30 UTC
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+  actions: read
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  scout:
+    name: Autonomous Gemini Learning Scout & Pages Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run Gemini Learning Scout with HTTP Verification Gate
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SCOUT_GIST_ID: ${{ secrets.SCOUT_GIST_ID }}
+          SCOUT_GITHUB_TOKEN: ${{ secrets.SCOUT_GITHUB_TOKEN }}
+        run: npm run scout
+
+      - name: Commit & push fresh scout-briefing.json
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add public/scout-briefing.json
+          if git diff --staged --quiet; then
+            echo "No changes in public/scout-briefing.json."
+          else
+            git commit -m "chore(scout): scheduled gemini learning scout briefing [$(date -u +'%Y-%m-%d %H:%M UTC')]"
+            git pull --rebase -X ours origin main || true
+            git push
+          fi
+
+      - name: Export Expo Web Bundle & Snapshots for GitHub Pages
+        run: |
+          npx expo export -p web
+          sed -i 's|src="/_expo/|src="./_expo/|g' dist/index.html
+          sed -i 's|href="/favicon.ico"|href="./favicon.ico"|g' dist/index.html
+          if [ -f public/feed-snapshot.json ]; then
+            cp public/feed-snapshot.json dist/feed-snapshot.json
+          fi
+          if [ -f public/feed-reservoir.json ]; then
+            cp public/feed-reservoir.json dist/feed-reservoir.json
+          fi
+          if [ -f public/scout-briefing.json ]; then
+            cp public/scout-briefing.json dist/scout-briefing.json
+          fi
+          cp dist/index.html dist/404.html
+          touch dist/.nojekyll
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: './dist'
+
+  deploy:
+    name: Deploy Scout Briefing Bundle to GitHub Pages
+    needs: scout
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Wait for github-pages artifact propagation
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          API_URL="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?name=github-pages"
+          for i in $(seq 1 15); do
+            COUNT=$(curl -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "${API_URL}" | jq -r '.total_count // 0' 2>/dev/null || echo 0)
+            case "${COUNT}" in ''|*[!0-9]*) COUNT=0 ;; esac
+            echo "Attempt ${i}/15: github-pages artifact total_count=${COUNT}"
+            if [ "${COUNT}" -ge 1 ]; then
+              sleep 5
+              exit 0
+            fi
+            sleep 2
+          done
+          sleep 5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

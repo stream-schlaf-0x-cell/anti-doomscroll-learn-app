@@ -892,6 +892,15 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
         </View>
       )}
 
+      {Boolean(item.scoutMeta?.triggerReason) && (
+        <View style={[styles.editorialBadgeRow, { backgroundColor: colors.surfaceSecondary, borderColor: colors.borderSubtle }]}>
+          <Ionicons name="compass-outline" size={12} color={colors.accent} style={{ marginRight: 5 }} />
+          <Text style={[styles.editorialBadgeText, { color: colors.textSecondary }]} numberOfLines={1}>
+            Lern-Scout · {item.scoutMeta?.triggerReason}
+          </Text>
+        </View>
+      )}
+
       {Boolean(item.isStoryDossier && item.corroboratingSources && item.corroboratingSources.length > 0) && (
         <View
           style={[

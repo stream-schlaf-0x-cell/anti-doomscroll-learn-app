@@ -37,7 +37,8 @@ import { OpenWebHarvester } from '../ingestion/openWebHarvester';
 import { appearanceHistoryService, AppearanceRecord } from '../data/appearanceHistoryService';
 import { BackupService } from '../data/backupService';
 import { RaindropService } from '../raindrop/raindropService';
-import { FeatureModuleId } from '../modules/featureRegistry';
+import { FeatureModuleId, isFeatureEnabled } from '../modules/featureRegistry';
+import { loadScoutBriefing } from '../scout/geminiScoutService';
 import { refreshLocalEdition } from './localFeedRefresh';
 import { cloudSyncService, CloudSyncConfig } from '../sync/cloudSyncService';
 import { defaultGraphRepository } from '../graph/graphRepository';
@@ -874,10 +875,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         selectedEditionTypeRef.current = nextEdition;
       }
 
-      const [snapRes, liveRes] = await Promise.allSettled([
+      const [snapRes, liveRes, scoutWakeRes] = await Promise.allSettled([
         feedRepository.hydrateFromPublicSnapshot?.(remoteSnapshotUrlRef.current, { forceRefresh: true }),
-        ContinuousLiveNewsService.refreshLiveFeeds(true)
+        ContinuousLiveNewsService.refreshLiveFeeds(true),
+        isFeatureEnabled(latestProfileRef.current, 'gemini_scout')
+          ? loadScoutBriefing({ forceRefresh: isNewDay })
+          : Promise.resolve(null)
       ]);
+
+      if (
+        scoutWakeRes.status === 'fulfilled' &&
+        scoutWakeRes.value &&
+        scoutWakeRes.value.items.length > 0 &&
+        feedRepository.addItems
+      ) {
+        feedRepository.addItems(scoutWakeRes.value.items, {
+          operationType: 'background_sync',
+          pinInserted: false,
+          preCurated: true
+        });
+      }
 
       if (snapRes.status === 'fulfilled' && snapRes.value?.success) {
         const syncText = `Stand ${snapRes.value.snapshotDate || new Date(nowMs).toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' })} • ${snapRes.value.itemCount} Impulse`;
@@ -1062,14 +1079,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       try {
         const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
         await Promise.race([
-          (async () => {
-            const res = await feedRepository.hydrateFromPublicSnapshot?.(currentSnapshotUrl);
-            if (res?.success) {
-              const syncText = `Stand ${res.snapshotDate || new Date().toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' })} • ${res.itemCount} Impulse`;
-              setSnapshotSyncInfo(syncText);
-              await appStorage.setItem('@atem:snapshot_sync_info:v1', syncText).catch(() => {});
-            }
-          })().catch(() => {}),
+          Promise.allSettled([
+            (async () => {
+              const res = await feedRepository.hydrateFromPublicSnapshot?.(currentSnapshotUrl);
+              if (res?.success) {
+                const syncText = `Stand ${res.snapshotDate || new Date().toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' })} • ${res.itemCount} Impulse`;
+                setSnapshotSyncInfo(syncText);
+                await appStorage.setItem('@atem:snapshot_sync_info:v1', syncText).catch(() => {});
+              }
+            })(),
+            (async () => {
+              if (!isFeatureEnabled(loadedProfile, 'gemini_scout')) return;
+              const scoutRes = await loadScoutBriefing();
+              if (scoutRes.items.length > 0 && feedRepository.addItems) {
+                feedRepository.addItems(scoutRes.items, {
+                  operationType: 'background_sync',
+                  pinInserted: false,
+                  preCurated: true
+                });
+              }
+            })()
+          ]),
           sleep(snapshotBudgetMs)
         ]);
       } catch {

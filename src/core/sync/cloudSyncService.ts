@@ -29,6 +29,14 @@ import {
   getPreferredProvider,
   getSelectedModelId
 } from '../ai/atmenAiClient';
+import { isFeatureEnabled } from '../modules/featureRegistry';
+import {
+  buildCuriosityBrief,
+  GIST_SCOUT_CONTEXT_FILENAME,
+  loadScoutDirective,
+  saveScoutDirective,
+  serializeScoutContextForSync
+} from '../scout/geminiScoutService';
 
 function isHydrogenModelId(modelId?: string): boolean {
   const clean = (modelId || '').trim();
@@ -107,7 +115,8 @@ export function canonicalSnapshotFingerprint(snapshot: AtmenSyncSnapshot): strin
     dismissedItemIds: [...(snapshot.dismissedItemIds || [])].sort(),
     seenImpressions: snapshot.seenImpressions || {},
     hivemindTracks: sortById(snapshot.hivemindTracks),
-    deletedHivemindTrackIds: [...(snapshot.deletedHivemindTrackIds || [])].sort()
+    deletedHivemindTrackIds: [...(snapshot.deletedHivemindTrackIds || [])].sort(),
+    scoutDirective: snapshot.scoutDirective || ''
   };
 
   return JSON.stringify(stableSortValue(canonical));
@@ -149,6 +158,7 @@ export interface AtmenSyncSnapshot {
   seenImpressions?: Record<string, { firstSeenAt: string; lastSeenAt: string; count: number }>;
   hivemindTracks?: HivemindLearningTrack[];
   deletedHivemindTrackIds?: string[];
+  scoutDirective?: string;
 }
 
 export interface PairingPayload {
@@ -603,7 +613,10 @@ export function mergeSyncSnapshots(
     dismissedItemIds: mergedDismissedItemIds,
     seenImpressions: cappedImpressions,
     hivemindTracks: mergedHivemindTracks,
-    deletedHivemindTrackIds: Array.from(deletedTrackSet)
+    deletedHivemindTrackIds: Array.from(deletedTrackSet),
+    scoutDirective: isRemoteNewer
+      ? (remote.scoutDirective ?? local.scoutDirective)
+      : (local.scoutDirective ?? remote.scoutDirective)
   };
 }
 
@@ -808,16 +821,30 @@ export async function pushSnapshotToGist(
     'User-Agent': 'Atmen-Single-Instance-Sync'
   };
 
+  const gistFiles: Record<string, { content: string }> = {
+    [GIST_SYNC_FILENAME]: {
+      content: JSON.stringify(envelope, null, 2)
+    }
+  };
+
+  if (snapshot.profile && isFeatureEnabled(snapshot.profile, 'gemini_scout')) {
+    const scoutBrief = buildCuriosityBrief(
+      snapshot.profile,
+      snapshot.savedArticles || [],
+      snapshot.interactions || {},
+      snapshot.scoutDirective
+    );
+    gistFiles[GIST_SCOUT_CONTEXT_FILENAME] = {
+      content: JSON.stringify(serializeScoutContextForSync(scoutBrief), null, 2)
+    };
+  }
+
   const resp = await fetch(`https://api.github.com/gists/${gistId.trim()}`, {
     method: 'PATCH',
     headers,
     body: JSON.stringify({
       description: 'ATMEN Single-Instance Live Sync Vault',
-      files: {
-        [GIST_SYNC_FILENAME]: {
-          content: JSON.stringify(envelope, null, 2)
-        }
-      }
+      files: gistFiles
     })
   });
 
@@ -910,7 +937,8 @@ export class CloudSyncService {
       directProvider,
       directModel,
       hivemindTracks,
-      deletedHivemindTrackIds
+      deletedHivemindTrackIds,
+      scoutDirective
     ] = await Promise.all([
       this.profileRepo.getProfile().catch(() => DEFAULT_USER_PROFILE),
       this.spaceRepo.getAllSpaces().catch(() => []),
@@ -925,7 +953,8 @@ export class CloudSyncService {
       getPreferredProvider(this.storage).catch(() => 'gemini' as const),
       getSelectedModelId(this.storage).catch(() => DEFAULT_GEMINI_MODEL),
       hivemindLearningService.getTracks(this.storage).catch(() => []),
-      hivemindLearningService.getDeletedTrackIds(this.storage).catch(() => [])
+      hivemindLearningService.getDeletedTrackIds(this.storage).catch(() => []),
+      loadScoutDirective(this.storage).catch(() => '')
     ]);
 
     const interactions: Record<string, ReadingInteraction> = {};
@@ -1000,7 +1029,8 @@ export class CloudSyncService {
       dismissedItemIds,
       seenImpressions,
       hivemindTracks,
-      deletedHivemindTrackIds
+      deletedHivemindTrackIds,
+      ...(scoutDirective ? { scoutDirective } : {})
     };
   }
 
@@ -1116,6 +1146,9 @@ export class CloudSyncService {
     }
 
     // 8. Hivemind Learning Tracks
+    if (typeof snapshot.scoutDirective === 'string') {
+      writes.push(saveScoutDirective(snapshot.scoutDirective, this.storage));
+    }
     if (snapshot.deletedHivemindTrackIds) {
       writes.push(this.storage.setItem(DELETED_HIVEMIND_TRACK_IDS_KEY, JSON.stringify(snapshot.deletedHivemindTrackIds)));
     }

@@ -166,12 +166,16 @@ describe('Audit Remediation & Verification Suite (Master Execution Plan)', () =>
   });
 
   it('5. Feature registry default state and toggling', () => {
-    // All 14 modules must be registered (including investigation & card_quick_takeaways)
-    assert.strictEqual(FEATURE_MODULES.length, 14);
+    // All 15 modules must be registered (including investigation, card_quick_takeaways & gemini_scout)
+    assert.strictEqual(FEATURE_MODULES.length, 15);
 
     const quickTakeawaysMod = FEATURE_MODULES.find(m => m.id === 'card_quick_takeaways');
     assert.ok(quickTakeawaysMod, 'card_quick_takeaways module must exist');
     assert.strictEqual(quickTakeawaysMod.defaultEnabled, true);
+
+    const geminiScoutMod = FEATURE_MODULES.find(m => m.id === 'gemini_scout');
+    assert.ok(geminiScoutMod, 'gemini_scout module must exist');
+    assert.strictEqual(geminiScoutMod.defaultEnabled, true);
 
     // All must be enabled by default
     for (const mod of FEATURE_MODULES) {

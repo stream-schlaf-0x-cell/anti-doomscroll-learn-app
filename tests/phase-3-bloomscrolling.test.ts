@@ -24,11 +24,15 @@ import { generateHivemindStream } from '../src/core/synthesis/onTheFlyStreamServ
 
 describe('Phase 3: Bloomscrolling Engine, Native Atem Integration, Quizzes & Simplified Hub', () => {
   it('1. Feature Registry cleanly integrates 3 Phase 3 modules with default enabled', () => {
-    assert.strictEqual(FEATURE_MODULES.length, 14);
+    assert.strictEqual(FEATURE_MODULES.length, 15);
 
     const quickTakeawaysMod = FEATURE_MODULES.find(m => m.id === 'card_quick_takeaways');
     assert.ok(quickTakeawaysMod, 'card_quick_takeaways module must exist');
     assert.strictEqual(quickTakeawaysMod.defaultEnabled, true);
+
+    const geminiScoutMod = FEATURE_MODULES.find(m => m.id === 'gemini_scout');
+    assert.ok(geminiScoutMod, 'gemini_scout module must exist');
+    assert.strictEqual(geminiScoutMod.defaultEnabled, true);
 
     const breathingMod = FEATURE_MODULES.find(m => m.id === 'breathing_portal');
     assert.ok(breathingMod, 'breathing_portal module must exist');

@@ -355,6 +355,17 @@ export const CommunityHighlightSchema = z.object({
 });
 export type CommunityHighlight = z.infer<typeof CommunityHighlightSchema>;
 
+export const ScoutMissionTypeSchema = z.enum(['mechanism', 'thread_followup', 'hidden_gem']);
+export type ScoutMissionType = z.infer<typeof ScoutMissionTypeSchema>;
+
+export const ScoutMetaSchema = z.object({
+  mission: ScoutMissionTypeSchema,
+  triggerReason: z.string(),
+  scoutedAt: z.string(),
+  verifiedUrl: z.boolean().default(true)
+});
+export type ScoutMeta = z.infer<typeof ScoutMetaSchema>;
+
 export const FeedItemSchema = z.object({
   id: z.string(),
   type: ContentTypeSchema,
@@ -543,7 +554,8 @@ export const FeedItemSchema = z.object({
   socraticSalon: SocraticSalonPerspectivesSchema.optional(),
   isStaticFallback: z.boolean().optional(),
   communityHighlights: z.array(CommunityHighlightSchema).max(5).optional(),
-  cardTakeaways: z.array(z.string()).max(4).optional()
+  cardTakeaways: z.array(z.string()).max(4).optional(),
+  scoutMeta: ScoutMetaSchema.optional()
 });
 export const ArtMetaSchema = z.object({
   artist: z.string(),

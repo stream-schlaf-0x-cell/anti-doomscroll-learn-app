@@ -13,6 +13,7 @@ import { loadAiCredentials, onAiCredentialsChange } from '../../core/ai/atmenAiC
 import { EnrichmentLedgerSummary } from '../../core/enrichment/types';
 import { defaultSourceRepository } from '../../core/data/sourceRepository';
 import { TOPIC_SPACE_MAP, TopicTag } from '../../core/domain/types';
+import { isFeatureEnabled } from '../../core/modules/featureRegistry';
 import { NewsHubModal } from './NewsHubModal';
 import { UltraMasterModal } from './UltraMasterModal';
 import { AtmenSymbol } from './AtmenSymbol';
@@ -29,7 +30,8 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
   selectedTopicFilter = 'all',
   onSelectTopicFilter
 }) => {
-  const { colors, savedArticles, interactions, refreshFeed, shuffleFeed, spaces } = useApp();
+  const { colors, profile, savedArticles, interactions, refreshFeed, shuffleFeed, spaces } = useApp();
+  const geminiScoutEnabled = isFeatureEnabled(profile, 'gemini_scout');
   const [showUltraMasterModal, setShowUltraMasterModal] = useState<boolean>(false);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
@@ -148,6 +150,40 @@ export const DesktopSidebar: React.FC<DesktopSidebarProps> = ({
               🌈 Alle Spaces (Bloom-Mix)
             </Text>
           </TouchableOpacity>
+
+          {geminiScoutEnabled && (
+            <TouchableOpacity
+              onPress={() =>
+                onSelectTopicFilter &&
+                onSelectTopicFilter(selectedTopicFilter === 'c/scout' ? 'all' : 'c/scout')
+              }
+              style={[
+                styles.spaceRowItem,
+                {
+                  backgroundColor:
+                    selectedTopicFilter === 'c/scout' ? colors.accentSubtle : colors.surfaceSecondary,
+                  borderColor:
+                    selectedTopicFilter === 'c/scout' ? colors.accent : colors.borderSubtle
+                }
+              ]}
+              activeOpacity={0.8}
+            >
+              <Ionicons
+                name="compass-outline"
+                size={15}
+                color={colors.accent}
+                style={{ marginRight: 8 }}
+              />
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.spaceRowTitle, { color: colors.textPrimary, fontWeight: '700' }]}>
+                  Lern-Scout (Experimentell)
+                </Text>
+              </View>
+              {selectedTopicFilter === 'c/scout' && (
+                <Ionicons name="checkmark-circle" size={15} color={colors.accent} />
+              )}
+            </TouchableOpacity>
+          )}
 
           {/* Meine Custom Channels */}
           {spaces.filter(s => s.isCustom).length > 0 && (

@@ -12,6 +12,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "dump": "tsx scripts/generate-codebase-dumps.ts",
     "ingest": "tsx scripts/run-pipeline.ts",
+    "scout": "tsx scripts/run-gemini-scout.ts",
     "daemon": "tsx scripts/daily-pipeline-daemon.ts"
   },
   "dependencies": {

@@ -740,6 +740,8 @@ export class LocalFeedRepository implements IFeedRepository {
       if (
         (item.id.startsWith('hivemind-') && !isDeprecatedShowcaseStarterItem(item)) ||
         item.id.startsWith('flourish-') ||
+        item.id.startsWith('scout-') ||
+        Boolean(item.scoutMeta) ||
         (item.isEvergreenGem === true && item.space === 'c/kunst_galerie') ||
         Boolean((item as any).isSaved)
       ) {

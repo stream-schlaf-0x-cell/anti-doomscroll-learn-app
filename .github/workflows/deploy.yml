@@ -48,6 +48,16 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
         run: npm run ingest
 
+      - name: Bootstrap Public Scout Briefing (When Empty & Key Configured)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SCOUT_GIST_ID: ${{ secrets.SCOUT_GIST_ID }}
+          SCOUT_GITHUB_TOKEN: ${{ secrets.SCOUT_GITHUB_TOKEN }}
+        run: |
+          if [ -n "${GEMINI_API_KEY}" ] && ! grep -q '"id": "scout-' public/scout-briefing.json 2>/dev/null; then
+            npm run scout || true
+          fi
+
       - name: Export Expo Web Bundle for GitHub Pages
         run: |
           npx expo export -p web
@@ -58,6 +68,9 @@ jobs:
           fi
           if [ -f public/feed-reservoir.json ]; then
             cp public/feed-reservoir.json dist/feed-reservoir.json
+          fi
+          if [ -f public/scout-briefing.json ]; then
+            cp public/scout-briefing.json dist/scout-briefing.json
           fi
           cp dist/index.html dist/404.html
           touch dist/.nojekyll
