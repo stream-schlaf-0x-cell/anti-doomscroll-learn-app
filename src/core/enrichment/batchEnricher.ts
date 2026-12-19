@@ -28,6 +28,7 @@ import {
   isLikelyBannerOrLogoUrl
 } from '../utils/imageQuality';
 import { extractCleanArticleFromHtml, enrichStubItemWithFulltext } from '../ingestion/webContentExtractor';
+import { isYouTubeShortEntry } from '../ingestion/rssParser';
 export { upgradeImageResolutionUrl, extractCleanArticleFromHtml, enrichStubItemWithFulltext };
 
 const defaultReaderAiCache = new EnrichmentCache<any>(
@@ -518,7 +519,13 @@ export function isDomesticPartyPolitics(title: string, text: string = ''): boole
 }
 
 export const POLITICAL_PROTEST_SOCIETY_REGEX =
-  /\b(protest\w*|demonstrier\w*|ausschreitung\w*|polizei|regierung\w*|koalition\w*|wahl\w*|bundestagswahl|landtagswahl|krieg\w*|streik\w*|bundestag|landtag|gericht|verfassungsgericht|afd|spd|cdu|csu|fdp|bsw|grüne|grünen|linkspartei|linke|habeck|politician\w*|green party|minister\w*|verteidigungsminister\w*|bundesarbeitsminister\w*|government\w*|election\w*|parliament\w*|klima\w*|wirtschaft\w*|geopolitics|geopolitik|luftalarm|drohne\w*|baltikum|litauen|lettland|estland|nato|bundeswehr|rakete\w*|ukraine|russland|sicherheitspolitik)\b/i;
+  /\b(protest\w*|demonstrier\w*|ausschreitung\w*|polizei|regierung\w*|koalition\w*|wahl\w*|bundestagswahl|landtagswahl|krieg\w*|streik\w*|bundestag|landtag|gericht|verfassungsgericht|afd|spd|cdu|csu|fdp|bsw|grüne|grünen|linkspartei|linke|habeck|politician\w*|green party|minister\w*|verteidigungsminister\w*|bundesarbeitsminister\w*|government\w*|election\w*|parliament\w*|klimapolitik|klimaabkommen|klimagipfel|klimaschutzgesetz|wirtschaftspolitik|wirtschaftsminister\w*|wirtschaftskrise|geopolitics|geopolitik|luftalarm|drohne\w*|baltikum|litauen|lettland|estland|nato|bundeswehr|rakete\w*|ukraine|russland|sicherheitspolitik)\b/i;
+
+const EXPLICIT_PHILOSOPHY_ETHICS_REGEX =
+  /\b(philosoph\w*|ethik|ethics|moralphilosoph\w*|epistemolog\w*|erkenntnistheor\w*|ontolog\w*|phänomenolog\w*|existenzialis\w*|stoizis\w*|sokrates|platon|aristoteles|kant|hegel|nietzsche|habermas|arendt|foucault|wittgenstein|rawls|dialektik|metaphys\w*|willensfreiheit|free will)\b/i;
+
+const FACTCHECK_OR_BREAKING_POLITICS_DOMAIN_REGEX =
+  /\b(leadstories\.com|factcheck\.org|snopes\.com|politifact\.com)\b/i;
 
 /** Detects protest, political conflict, legal, or societal disruption articles. */
 export function isPoliticalOrProtestNews(title: string, text: string = ''): boolean {
@@ -757,7 +764,10 @@ const NON_POLICY_CRIME_OUTRAGE_REGEX =
   /\b(?:missbrauch\w*|ermittlungen\s+in\b|rassismusvorwürf\w*|verbietet\s+gesichtsschleier)\b/i;
 
 const CONSUMER_GEAR_SPAM_REGEX =
-  /(?:\b(?:\d+\s+)?best\s+meal\s+delivery\b|\btest:\s*peugeot\b|\bfritz!box.{0,80}(?:labor|pro|fiber)\b|\bgta\s*6\b|\bearly\s+black\s+friday\b|\bfür\s+\d+\s+.{0,80}leser\s+kostenlos\b|\bjust\s+[£€$]\d+|\bfloorboard-?modeler\b|\boverdrive.{0,80}pedal\b|\bringconn\b|\bsmart\s*ring\b|\bpiratenspiels?\s+verklagt\b|\bcybertruck.{0,80}beliebt\b)/i;
+  /(?:\b(?:\d+\s+)?best\s+meal\s+delivery\b|\btest:\s*peugeot\b|\bfritz!box.{0,80}(?:labor|pro|fiber)\b|\bgta\s*6\b|\bearly\s+black\s+friday\b|\bfür\s+\d+\s+.{0,80}leser\s+kostenlos\b|\bjust\s+[£€$]\d+|\bfloorboard-?modeler\b|\boverdrive.{0,80}pedal\b|\bringconn\b|\bsmart\s*ring\b|\bpiratenspiels?\s+verklagt\b|\bcybertruck.{0,80}beliebt\b|\bkabel\s+kaufen\b|\bcable\s+guy\b|\bpraktisches\s+tool\s+hilft\s+beim\s+kabel)/i;
+
+const LOCAL_TRAFFIC_OR_MUNICIPAL_TRIVIA_REGEX =
+  /\b(?:brücke\s+an\s+der\s+[^\n.]{1,60}\s+wieder\s+befahrbar|straßensperrung|baustelleninfo|strengere\s+regeln\s+für\s+ferienwohnungen|kein\s+schnee,\s*keine\s+skilifte)\b/i;
 
 const SPECIALIST_ONCOLOGY_EEG_REGEX =
   /\b(?:colorectal\s+cancer|anticancer\s+drug\w*|tumor\s+architecture|aperiodic\s+eeg|frontiers\s+in\s+human\s+neuroscience)\b/i;
@@ -786,10 +796,11 @@ export function isDoomscrollOrOffTopicNoise(item: Partial<FeedItem> | null | und
   if (!fullBlob) return false;
 
   // 1. Blocked everywhere (including c/gesellschaft_politik):
-  //    tabloid police blotters, violent crime/murder/abuse, shopping deals, and consumer gear spam
+  //    tabloid police blotters, violent crime/murder/abuse, shopping deals, local roadwork/municipal trivia, and consumer gear spam
   if (
     TABLOID_POLICE_BLOTTER_CRIME_REGEX.test(combined) ||
     CONSUMER_GEAR_SPAM_REGEX.test(combined) ||
+    LOCAL_TRAFFIC_OR_MUNICIPAL_TRIVIA_REGEX.test(combined) ||
     isShoppingDealTitle(title) ||
     /\b9to5toys\.com\b/i.test(sourceBlob)
   ) {
@@ -838,10 +849,10 @@ const HEALTH_WETLAB_OR_RODENT_TERMS_REGEX =
   /\b(mice|mouse|rats?|rodent\w*|murine|zebrafish|drosophila|dolphins?|macaque|animal\s+model|knockout\s+mice|acute\s+brain\s+slices?|synaptic\s+transmission|prefrontal\s+synaptic|hippocampal\s+slices?|astrocyte|microglia|oligodendrocyte|mutational\s+spectrum|driver\s+genes|oncogenic|palmitoyl\w*|acyltransferase\w*|gabaa|zdhhc\d*|deficiency\s+modulates|robotic\s+knee|drug-resistant\s+epilepsy|electronic\s+health\s+record\s+algorithm)\b/i;
 
 const HEALTH_OFF_TOPIC_SPACE_OR_AI_REGEX =
-  /\b(astronaut\w*|space\s*agency|esa\s*training|spaceflight|spacecraft|alpine\s*fault|earthquake\w*|tectonic|context\s*scaling|llms?|large\s*language\s*model\w*|neural\s*network\w*|transformer\s*model|scaling\s*laws?|scott\s*aaronson|arxiv\.org|arbeitsmarkt\w*|arbeitslosenzahl\w*|hallo\s+leipzig)\b/i;
+  /\b(astronaut\w*|space\s*agency|esa\s*training|spaceflight|spacecraft|alpine\s*fault|earthquake\w*|tectonic|context\s*scaling|llms?|large\s*language\s*model\w*|neural\s*network\w*|transformer\s*model|scaling\s*laws?|scott\s*aaronson|arxiv\.org|arbeitsmarkt\w*|arbeitslosenzahl\w*|hallo\s+leipzig|ausstellung|tanztheater|choreograph\w*|iphone|smartphone|app-store|deutschlandticket|deskmodder|apfelpage|apfelplausch)\b/i;
 
 const ACCESSIBLE_HUMAN_HEALTH_SIGNAL_REGEX =
-  /\b(gesundheit\w*|medizin\w*|prävention|vorbeug\w*|lebensstil|longevity|langlebigkeit|gesund\s*altern|healthy\s*aging|schlaf\w*|sleep\w*|circadian\w*|zirkadian\w*|ernährung\w*|nutrition\w*|diet|diät|kalorien|calor\w*|eiweiß|protein|ballaststoff\w*|fiber|vitamine?|mikronährstoff\w*|mikrobiom\w*|microbiome|darmflora|gut\s*health|blutzucker|blood\s*sugar|insulin|stoffwechsel|metabolis\w*|fasten|fasting|krafttraining|ausdauertraining|lauftraining|intervalltraining|hiit|vo2\s*max|fitness|exercise|workout|strength\s*training|resistance\s*training|endurance|cardio\w*|herz-?kreislauf|herzgesundheit|blutdruck|blood\s*pressure|bewegung|spaziergang|walking|muskel\w*|muscle\w*|hypertrophy|recovery|regeneration|stressbewältigung|resilienz|resilience|mental\s*health|psychische\s*gesundheit|wohlbefinden|well-?being|burnout|achtsamkeit|mindfulness|entspannung|atemtechnik|breathing|immunsystem|immune\s*health|impfung|vaccination|vorsorge|therapie|patient\w*|ärzt\w*|arzt|klinik|symptome?|krankheit\w*|allergi\w*|schmerz\w*|kopfschmerz|migräne|rücken|herzinfarkt|schlaganfall|diabetes|krebsvorsorge|gesundheitswesen|krankenkasse|gratitude|dankbarkeit|mitgefühl|compassion|loneliness|einsamkeit|happiness|emotional\s*well-?being|selbstfürsorge|self-?care)\b/i;
+  /\b(gesundheit\w*|medizin\w*|prävention|vorbeug\w*|lebensstil|longevity|langlebigkeit|gesund\s*altern|healthy\s*aging|schlaf\w*|sleep\w*|circadian\w*|zirkadian\w*|ernährung\w*|nutrition\w*|diet|diät|kalorien|calor\w*|eiweiß|protein|ballaststoff\w*|fiber|vitamine?|mikronährstoff\w*|mikrobiom\w*|microbiome|darmflora|gut\s*health|blutzucker|blood\s*sugar|insulin|stoffwechsel|metabolis\w*|fasten|fasting|krafttraining|ausdauertraining|lauftraining|intervalltraining|hiit|vo2\s*max|fitness|exercise|workout|strength\s*training|resistance\s*training|endurance|cardio\w*|herz-?kreislauf|herzgesundheit|blutdruck|blood\s*pressure|körperliche\s+bewegung|bewegungsmangel|bewegungstraining|sportliche\s+bewegung|bewegungstherapie|spaziergang|walking|muskel\w*|muscle\w*|hypertrophy|recovery|regeneration|stressbewältigung|resilienz|resilience|mental\s*health|psychische\s*gesundheit|wohlbefinden|well-?being|burnout|achtsamkeit|mindfulness|entspannung|atemtechnik|nasenatmung|breathing|immunsystem|immune\s*health|impfung|vaccination|vorsorge|therapie|patient\w*|ärzt\w*|arzt|klinik|symptome?|krankheit\w*|allergi\w*|schmerz\w*|kopfschmerz|migräne|rücken|herzinfarkt|schlaganfall|diabetes|krebsvorsorge|gesundheitswesen|krankenkasse|gratitude|dankbarkeit|mitgefühl|compassion|loneliness|einsamkeit|happiness|emotional\s*well-?being|selbstfürsorge|self-?care)\b/i;
 
 /**
  * Layman Health & Longevity Gate:
@@ -895,6 +906,87 @@ export function isCrypticOrLowValueAggregatorStub(item: Partial<FeedItem> | null
   if (/\b(terminal borders|don['’]?t cost a cell|dotfiles|vim config|tmux\.conf)\b/i.test(title)) {
     return true;
   }
+  if (/^(what are you doing this weekend|weekend thread|open thread)\b/i.test(title)) {
+    return true;
+  }
+
+  return false;
+}
+
+const EXPLICIT_PAYWALL_MARKER_REGEX =
+  /(?:\[S\+\]|\(S\+\)|\[Z\+\]|\(Z\+\)|\[F\+\]|\(F\+\)|\bSPIEGEL\+|\bSZ\s*Plus\b|\bZEIT\s*\+|\bZEIT\s*Plus\b|\bFAZ\+|\bLVZ\+|Jetzt mit (?:SPIEGEL\+|SZ Plus|ZEIT\+|FAZ\+|LVZ\+) weiterlesen|Abonnieren Sie,? um weiterzulesen|Subscribe to continue reading|Roughly 2\/3rds of the reading list is paywalled)/i;
+
+const PAYWALL_URL_PATH_REGEX = /\/(?:plus|paywall|abo|premium-artikel)\//i;
+
+const PAYWALLED_OR_METERED_DOMAINS =
+  /(?:^|\.)(spiegel\.de|sueddeutsche\.de|faz\.net|zeit\.de|lvz\.de|handelsblatt\.com|welt\.de|wired\.com|nytimes\.com|ft\.com|wsj\.com|economist\.com|bloomberg\.com|theatlantic\.com|newyorker\.com|technologyreview\.com)$/i;
+
+/**
+ * Rejects paywalled articles and short unreadable paywall/RSS teaser stubs so
+ * readers never hit dead ends behind a subscription wall.
+ */
+export function isPaywalledOrUnreadableStub(item: Partial<FeedItem> | null | undefined): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const title = (item.title || '').trim();
+  const subtitle = (item.subtitle || '').trim();
+  const feedText = (item.feedText || '').trim();
+  const body = (item.body || '').trim();
+  const articleBody = (item.articleBody || '').trim();
+  const itemUrl = (item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '').trim();
+
+  if (
+    EXPLICIT_PAYWALL_MARKER_REGEX.test(`${title} ${subtitle} ${feedText} ${body} ${articleBody}`) ||
+    PAYWALL_URL_PATH_REGEX.test(itemUrl)
+  ) {
+    return true;
+  }
+
+  const isVisualOrVideo =
+    item.format === 'meme' ||
+    item.format === 'comic' ||
+    item.format === 'art_showcase' ||
+    item.format === 'youtube_gem' ||
+    item.space === 'c/memes' ||
+    item.space === 'c/kunst_galerie' ||
+    item.space === 'c/youtube' ||
+    item.primaryTopic === 'memes_satire' ||
+    item.primaryTopic === 'youtube_gems';
+  if (isVisualOrVideo) return false;
+
+  const isRealIngested = /^(?:live|openweb|fc)-/i.test(item.id || '');
+  if (!isRealIngested) return false;
+
+  let domain = (item.sourceDomain || '').toLowerCase().replace(/^www\./, '').trim();
+  if (!domain && itemUrl) {
+    try {
+      domain = new URL(itemUrl).hostname.toLowerCase().replace(/^www\./, '');
+    } catch {
+      domain = '';
+    }
+  }
+
+  const bestBody = cleanArticleBodyFormatting(articleBody || body || feedText, title);
+  const bodyWordCount = bestBody.split(/\s+/).filter(Boolean).length;
+
+  if (domain && PAYWALLED_OR_METERED_DOMAINS.test(domain) && bodyWordCount < 180) {
+    return true;
+  }
+
+  const isCommunityOrEncyclopedia =
+    Boolean(item.communityHighlights && item.communityHighlights.length > 0) ||
+    item.sourceTrustLevel === 'community_curated' ||
+    item.sourceTrustLevel === 'encyclopedia' ||
+    domain.includes('wikipedia.org');
+
+  if (
+    !isCommunityOrEncyclopedia &&
+    item.sourceTrustLevel !== 'public_broadcaster' &&
+    item.evidenceTier !== 'permitted_full_text' &&
+    /^(?:live|fc)-/i.test(item.id || '') &&
+    bodyWordCount < 25
+  ) {
+    return true;
+  }
 
   return false;
 }
@@ -903,13 +995,22 @@ function isVerifiedYouTubeGemItem(item: FeedItem): boolean {
   const isYt =
     item.format === 'youtube_gem' ||
     item.space === 'c/youtube' ||
-    item.primaryTopic === 'youtube_gems';
+    item.primaryTopic === 'youtube_gems' ||
+    Boolean(item.youtubeMeta);
   if (!isYt) return false;
   if (isDoomscrollOrOffTopicNoise(item)) return false;
-  const url = (item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '').trim();
-  const hasYtUrl = /youtube\.com|youtu\.be/i.test(url);
-  const hasValidThumb = Boolean(item.imageUrl && !isRejectedLowResOrLogoUrl(item.imageUrl));
+  const primaryUrl = (item.canonicalUrl || '').trim();
+  const refUrl = (item.sourceReferences?.[0]?.originalUrl || '').trim();
   const title = (item.title || '').trim();
+  const textSample = `${item.subtitle || ''} ${item.feedText || ''} ${item.body || ''}`;
+  if (
+    isYouTubeShortEntry(primaryUrl, title, textSample) ||
+    (refUrl ? isYouTubeShortEntry(refUrl, title, textSample) : false)
+  ) {
+    return false;
+  }
+  const hasYtUrl = /youtube\.com|youtu\.be/i.test(primaryUrl) || /youtube\.com|youtu\.be/i.test(refUrl);
+  const hasValidThumb = Boolean(item.imageUrl && !isRejectedLowResOrLogoUrl(item.imageUrl));
   return (
     hasYtUrl &&
     hasValidThumb &&
@@ -928,6 +1029,9 @@ export function satisfiesCuratedBodyContract(item: FeedItem | null | undefined):
   if (!item || typeof item !== 'object') return false;
   if (item.hivemindMeta?.trackId || item.memeMeta?.trackId) {
     return true;
+  }
+  if (isPaywalledOrUnreadableStub(item)) {
+    return false;
   }
   // Visual formats (memes, comics, art showcases) carry their value in image / punchline
   const isMemeLike =
@@ -963,8 +1067,24 @@ export function satisfiesCuratedBodyContract(item: FeedItem | null | undefined):
     return false;
   }
 
-  if (isVerifiedYouTubeGemItem(item)) {
-    return true;
+  const isYtCandidate =
+    item.format === 'youtube_gem' ||
+    item.space === 'c/youtube' ||
+    item.primaryTopic === 'youtube_gems' ||
+    Boolean(item.youtubeMeta);
+  if (isYtCandidate) {
+    return isVerifiedYouTubeGemItem(item);
+  }
+  const maybeYtUrl = `${item.canonicalUrl || ''} ${item.sourceReferences?.[0]?.originalUrl || ''}`;
+  if (
+    /youtube\.com|youtu\.be/i.test(maybeYtUrl) &&
+    isYouTubeShortEntry(
+      item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '',
+      item.title || '',
+      `${item.subtitle || ''} ${item.feedText || ''} ${item.body || ''}`
+    )
+  ) {
+    return false;
   }
 
   const title = (item.title || '').trim();
@@ -1037,6 +1157,9 @@ export function satisfiesDefaultCuratedStandard(item: FeedItem | null | undefine
   if (item.hivemindMeta?.trackId || item.memeMeta?.trackId) {
     return true;
   }
+  if (isPaywalledOrUnreadableStub(item)) {
+    return false;
+  }
 
   const isVisual =
     item.format === 'art_showcase' ||
@@ -1101,6 +1224,14 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
 
   const routingText = `${item.subtitle || ''} ${cleanedFeedText}`;
   const currentSpace = (item.space || '').toLowerCase();
+  const isProtectedMediaSpace =
+    item.format === 'youtube_gem' ||
+    item.format === 'meme' ||
+    item.format === 'comic' ||
+    currentSpace === 'c/youtube' ||
+    currentSpace === 'c/memes' ||
+    item.primaryTopic === 'youtube_gems' ||
+    item.primaryTopic === 'memes_satire';
   const isProtectedDidacticOrSynth =
     currentSpace === 'c/didaktik_labor' ||
     currentSpace === 'c/synth_alchemie' ||
@@ -1109,10 +1240,23 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
   const isGenuineArtShowcase =
     item.format === 'art_showcase' &&
     !/\b(trump|biden|putin|nvidia\s+ceo|bizarre\s+.*meme|cheetah\s+cubs|on\s+camera\s+at\s+the\s+zoo)\b/i.test(title);
-  const isPartyPolitics = !isGenuineArtShowcase && !isProtectedDidacticOrSynth && isDomesticPartyPolitics(title, routingText);
-  const isProtestOrPolitical = !isGenuineArtShowcase && !isProtectedDidacticOrSynth && isPoliticalOrProtestNews(title, routingText);
+  const hasExplicitPhilosophy = EXPLICIT_PHILOSOPHY_ETHICS_REGEX.test(`${title} ${routingText}`);
+  const isFactCheckPoliticalOutlet = FACTCHECK_OR_BREAKING_POLITICS_DOMAIN_REGEX.test(
+    `${item.sourceDomain || ''} ${item.canonicalUrl || ''} ${publisherName}`
+  );
+  const isPartyPolitics =
+    !isGenuineArtShowcase &&
+    !isProtectedDidacticOrSynth &&
+    !isProtectedMediaSpace &&
+    isDomesticPartyPolitics(title, routingText);
+  const isProtestOrPolitical =
+    !isGenuineArtShowcase &&
+    !isProtectedDidacticOrSynth &&
+    !isProtectedMediaSpace &&
+    (isPoliticalOrProtestNews(title, routingText) || isFactCheckPoliticalOutlet);
   const isCelebrity = isCelebrityFluff(title);
   const isExplicitAiOrCodePost = /\b(html|css|javascript|typescript|llms?|score-?seeking|gpt[-\s]?\d*|claude|gemini|openai|anthropic|reasoning model\w*|frontier ai|coding|programming|compiler|neural network)\b/i.test(`${title} ${routingText}`);
+  const hasExplicitAiTitle = /\b(llms?|score-?seeking|gpt[-\s]?\d*|claude|gemini|openai|anthropic|frontier ai|reasoning model\w*|coding|compiler|neural network)\b/i.test(title);
   const hasAuthenticArtSignal =
     isGenuineArtShowcase ||
     /\b(painting|gemälde|sculpture|skulptur|museum|exhibition|ausstellung|architektur|architecture|fotografie|photography|canvas|oil on|renaissance|barock|impressionis|modernism|installation)\b/i.test(`${title} ${routingText}`);
@@ -1128,18 +1272,50 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
       feedText: cleanedFeedText,
       body: cleanedBody
     });
+  const hasTrueSynthSignal =
+    /\b(synthesizer|\bsynth\b|eurorack|modular\s+synth\w*|moog|buchla|elektron\b|klangsynthese|sound\s*design|ableton|daw\b|midi|drum\s*machine|tape\s*loop\w*|psychoakustik|ambient|musik|music|sound|audio|klang|album|bandcamp|reverb|oscillator|wavetable)\b/i.test(
+      `${title} ${routingText}`
+    );
+  const isTrustedSynthDomain =
+    /\b(cdm\.link|synthtopia\.com|soundonsound\.com|attackmagazine\.com|daily\.bandcamp\.com|headphonecommute\.com|acloserlisten\.com|llllllll\.co)\b/i.test(
+      `${item.sourceDomain || ''} ${item.canonicalUrl || ''}`
+    );
+  const isNonAudioInSynth =
+    currentSpace === 'c/synth_alchemie' &&
+    !item.hivemindMeta?.trackId &&
+    (/\b(space\.com|science\.nasa\.gov|techxplore\.com|phys\.org|neustadt-ticker\.de)\b/i.test(
+      `${item.sourceDomain || ''} ${item.canonicalUrl || ''}`
+    ) ||
+      (!isTrustedSynthDomain && !hasTrueSynthSignal));
+  const isNonAiNoiseInAcceleration =
+    currentSpace === 'c/acceleration' &&
+    !hasExplicitAiTitle &&
+    (/\b(deutschlandticket|deskmodder\.de|9to5mac\.com\/.*podcast)\b/i.test(
+      `${title} ${item.sourceDomain || ''} ${item.canonicalUrl || ''}`
+    ) ||
+      isFactCheckPoliticalOutlet);
   const isImagelessMemeItem =
     /^(?:live|openweb)-/i.test(item.id || '') &&
     (currentSpace === 'c/memes' || item.primaryTopic === 'memes_satire' || item.format === 'meme' || item.format === 'comic') &&
     !item.memeMeta?.trackId &&
     !(item.imageUrl && !isRejectedLowResOrLogoUrl(item.imageUrl, true));
-  const isRoutableSpace = !currentSpace || currentSpace === 'c/serendipity' || currentSpace === 'c/dialektik' || currentSpace === 'c/kunst_galerie' || currentSpace === 'c/books' || isImagelessMemeItem;
+  const isRoutableSpace =
+    !currentSpace ||
+    currentSpace === 'c/serendipity' ||
+    currentSpace === 'c/dialektik' ||
+    currentSpace === 'c/kunst_galerie' ||
+    currentSpace === 'c/books' ||
+    currentSpace === 'c/acceleration' ||
+    currentSpace === 'c/chancen' ||
+    isImagelessMemeItem;
   const preserveCuratedTopic =
     !isAggregatorItem &&
     !isPartyPolitics &&
     !isProtestOrPolitical &&
     !isMisplacedInKunstGalerie &&
     !isMisplacedInHealthLongevity &&
+    !isNonAudioInSynth &&
+    !isNonAiNoiseInAcceleration &&
     !isImagelessMemeItem &&
     Boolean(item.primaryTopic) &&
     Boolean(currentSpace) &&
@@ -1151,23 +1327,34 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
       ? 'ai_apple'
       : isMisplacedInHealthLongevity
       ? (isExplicitAiOrCodePost ? 'ai_apple' : 'science_society')
+      : isNonAudioInSynth || isNonAiNoiseInAcceleration
+      ? 'science_society'
       : isImagelessMemeItem
       ? 'science_society'
       : item.primaryTopic || 'science_society';
 
-  let correctedTopic: TopicTag = isPartyPolitics && isRoutableSpace
+  const shouldRouteToPolicyChannel =
+    isPartyPolitics ||
+    (isProtestOrPolitical && !hasExplicitPhilosophy && !hasExplicitAiTitle);
+
+  let correctedTopic: TopicTag = shouldRouteToPolicyChannel
     ? 'science_society'
-    : isProtestOrPolitical && !/\b(llms?|score-?seeking|gpt|claude|gemini|openai|anthropic|frontier ai)\b/i.test(title)
-    ? 'philosophy_ethics'
     : preserveCuratedTopic
     ? item.primaryTopic
     : classifyTopicDeterministically(title, routingText, classificationFallback);
 
-  if ((isProtestOrPolitical || isPartyPolitics) && correctedTopic === 'book_mastery') {
-    correctedTopic = 'philosophy_ethics';
+  if (shouldRouteToPolicyChannel && correctedTopic === 'book_mastery') {
+    correctedTopic = 'science_society';
   }
   if (isMisplacedInHealthLongevity && correctedTopic === 'health_biohacking') {
     correctedTopic = isExplicitAiOrCodePost ? 'ai_apple' : 'science_society';
+  }
+  if (isNonAudioInSynth && correctedTopic === 'sound_synthesis') {
+    correctedTopic = classifyTopicDeterministically(title, routingText, 'science_society');
+    if (correctedTopic === 'sound_synthesis') correctedTopic = 'science_society';
+  }
+  if (isNonAiNoiseInAcceleration && correctedTopic === 'ai_apple') {
+    correctedTopic = isFactCheckPoliticalOutlet ? 'science_society' : classifyTopicDeterministically(title, routingText, 'science_society');
   }
   if (isImagelessMemeItem && correctedTopic === 'memes_satire') {
     correctedTopic = classifyTopicDeterministically(title, routingText, 'science_society');
@@ -1177,22 +1364,24 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
   let routedSpace: string | undefined = item.space;
   if (isImagelessMemeItem) {
     routedSpace = TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/serendipity';
-  } else if (isMisplacedInHealthLongevity) {
-    routedSpace = TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/serendipity';
+  } else if (isMisplacedInHealthLongevity || isNonAudioInSynth || isNonAiNoiseInAcceleration) {
+    routedSpace = isFactCheckPoliticalOutlet
+      ? 'c/gesellschaft_politik'
+      : TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/serendipity';
   } else if (isAggregatorItem && currentSpace === 'c/kontemplation' && correctedTopic !== 'contemplation_mind') {
     routedSpace = TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/dialektik';
   } else if (isMisplacedInKunstGalerie) {
     routedSpace = TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/acceleration';
-  } else if (isPartyPolitics && isRoutableSpace) {
+  } else if (shouldRouteToPolicyChannel && (isRoutableSpace || isPartyPolitics || isFactCheckPoliticalOutlet)) {
     routedSpace = 'c/gesellschaft_politik';
-  } else if (isProtestOrPolitical && (currentSpace === 'c/serendipity' || currentSpace === 'c/kunst_galerie' || currentSpace === 'c/books' || !currentSpace)) {
+  } else if (isProtestOrPolitical && hasExplicitPhilosophy && (currentSpace === 'c/serendipity' || currentSpace === 'c/kunst_galerie' || currentSpace === 'c/books' || !currentSpace)) {
     routedSpace = 'c/dialektik';
   } else if (isCelebrity && (!currentSpace || currentSpace === 'c/dialektik')) {
     routedSpace = 'c/kultur';
   }
 
-  if ((isProtestOrPolitical || isPartyPolitics) && routedSpace === 'c/books') {
-    routedSpace = 'c/dialektik';
+  if (shouldRouteToPolicyChannel && routedSpace === 'c/books') {
+    routedSpace = 'c/gesellschaft_politik';
   }
   if (!routedSpace || !String(routedSpace).startsWith('c/')) {
     routedSpace = TOPIC_SPACE_MAP[correctedTopic]?.space || 'c/serendipity';
@@ -1600,9 +1789,9 @@ export function classifyTopicDeterministically(
     return 'ai_apple';
   }
 
-  // Political, Protest, Geopolitics, Defense or Societal Conflict -> Philosophy & Ethics / Discourse
+  // Political, Protest, Geopolitics, Defense or Societal Conflict -> Philosophy ONLY when explicit philosophy/ethics terms exist, else Society & Politics
   if (isPoliticalOrProtestNews(title, body)) {
-    return 'philosophy_ethics';
+    return EXPLICIT_PHILOSOPHY_ETHICS_REGEX.test(combined) ? 'philosophy_ethics' : 'science_society';
   }
 
   // Science & Society / Biology / Physics / Space
@@ -1614,9 +1803,9 @@ export function classifyTopicDeterministically(
     return 'science_society';
   }
 
-  // Sound Synthesis & Music Craft
+  // Sound Synthesis & Music Craft (strict music/synthesis context — never bare "filter", "modular", "patch", "frequenz")
   if (
-    /\b(synthesizer|synth|eurorack|modular|moog|filter|reverb|ambient|klang|frequenz|audio|midi|ableton|patch)\b/i.test(
+    /\b(synthesizer|\bsynth\b|eurorack|modular\s+synth\w*|moog|buchla|elektron\b|klangsynthese|sound\s*design|ableton|daw\b|midi|drum\s*machine|tape\s*loop\w*|psychoakustik|ambient\s+music|electronic\s+music|modularmusik)\b/i.test(
       combined
     )
   ) {
@@ -1650,9 +1839,9 @@ export function classifyTopicDeterministically(
     return 'german_didactics';
   }
 
-  // Health & Biohacking (only explicit fitness/exercise/longevity/human-health terms; never bare "training")
+  // Health & Biohacking (only explicit fitness/exercise/longevity/human-health terms; never bare "training" or "bewegung")
   if (
-    /\b(schlaf|circadian|longevity|fasten|ernährung|dopamin|cortisol|mikrobiom|herzfrequenz|krafttraining|ausdauertraining|lauftraining|intervalltraining|hiit|vo2\s*max|strength training|resistance training|endurance training|aerobic exercise|mobility|bewegung|spaziergang)\b/i.test(
+    /\b(schlaf|circadian|longevity|fasten|ernährung|dopamin|cortisol|mikrobiom|herzfrequenz|krafttraining|ausdauertraining|lauftraining|intervalltraining|hiit|vo2\s*max|strength training|resistance training|endurance training|aerobic exercise|mobility|körperliche\s+bewegung|bewegungsmangel|bewegungstraining|sportliche\s+bewegung|spaziergang)\b/i.test(
       combined
     )
   ) {
@@ -2356,63 +2545,140 @@ export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
   const STOPWORDS_CLUSTER = new Set([
     'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einer', 'einem', 'einen',
     'und', 'oder', 'aber', 'nach', 'vor', 'bei', 'mit', 'von', 'aus', 'auf', 'in', 'im',
-    'teils', 'mehr', 'neue', 'aktuell', 'bericht', 'video', 'liveticker', 'ticker', 'hintergrund',
-    'the', 'and', 'for', 'with', 'from', 'into', 'about', 'after', 'over'
+    'teils', 'mehr', 'neue', 'neuer', 'neues', 'aktuell', 'bericht', 'video', 'liveticker',
+    'ticker', 'hintergrund', 'news', 'tages', 'prüfen', 'prüfung', 'lassen', 'gegen', 'will',
+    'wohl', 'gibt', 'über', 'unter', 'durch', 'zum', 'zur', 'sich', 'auch', 'nicht', 'noch',
+    'the', 'and', 'for', 'with', 'from', 'into', 'about', 'after', 'over', 'what', 'when', 'how', 'why'
+  ]);
+  const SHORT_ENTITY_WHITELIST = new Set([
+    'afd', 'spd', 'cdu', 'csu', 'fdp', 'bsw', 'eu', 'uno', 'who', 'llm', 'gpt', 'agi', 'ard', 'zdf', 'dlf', 'ezb', 'ice', 'bpb', 'ndr', 'br24'
+  ]);
+  const GENERIC_STEM_STOPLIST = new Set([
+    'deutsc', 'europä', 'gesell', 'wissen', 'forsch', 'kultur', 'politi', 'system', 'arbeit', 'lebens', 'mensch', 'berich', 'aktuel', 'studie', 'projek', 'entwick', 'geschich'
   ]);
 
   const extractDistinctiveTokens = (title: string): Set<string> => {
     const rawTokens = (title || '')
       .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s-]/gu, '')
+      .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
       .split(/\s+/);
     const tokens = new Set<string>();
-    for (const t of rawTokens) {
-      const clean = t.trim();
-      if (clean.length >= 4 && !STOPWORDS_CLUSTER.has(clean)) {
+    const addTokenWithStem = (tok: string) => {
+      const clean = tok.trim();
+      if (!clean || STOPWORDS_CLUSTER.has(clean)) return;
+      if (SHORT_ENTITY_WHITELIST.has(clean) || clean.length >= 4) {
         tokens.add(clean);
+      }
+      if (clean.length >= 6) {
+        const prefix = clean.slice(0, 6);
+        if (!GENERIC_STEM_STOPLIST.has(prefix) && !STOPWORDS_CLUSTER.has(prefix)) {
+          tokens.add(`stem:${prefix}`);
+        }
+      }
+    };
+    for (const raw of rawTokens) {
+      const clean = raw.replace(/^-+|-+$/g, '').trim();
+      if (!clean) continue;
+      if (clean.includes('-')) {
+        const parts = clean.split('-').filter(Boolean);
+        for (const part of parts) {
+          addTokenWithStem(part);
+        }
+        addTokenWithStem(clean.replace(/-/g, ''));
+      } else {
+        addTokenWithStem(clean);
       }
     }
     return tokens;
   };
 
-  const itemTokens = items.map(it => extractDistinctiveTokens(it.title));
+  // Prefer fuller/non-paywalled articles first so they become the lead card of any dossier cluster
+  const ordered = [...items].sort((a, b) => {
+    const payA = isPaywalledOrUnreadableStub(a) ? 1 : 0;
+    const payB = isPaywalledOrUnreadableStub(b) ? 1 : 0;
+    if (payA !== payB) return payA - payB;
+    return (b.wordCount || 0) - (a.wordCount || 0);
+  });
+
+  const itemTokens = ordered.map(it => extractDistinctiveTokens(it.title));
+  const itemTimes = ordered.map(it => new Date(it.publishedAt).getTime());
+
+  const countSharedTokens = (i: number, j: number): number => {
+    const a = itemTokens[i];
+    const b = itemTokens[j];
+    let sharedCount = 0;
+    const countedNonStem = new Set<string>();
+    for (const tok of a) {
+      if (!tok.startsWith('stem:') && b.has(tok)) {
+        sharedCount++;
+        countedNonStem.add(tok.slice(0, 6));
+      }
+    }
+    for (const tok of a) {
+      if (tok.startsWith('stem:') && b.has(tok)) {
+        const prefix = tok.slice(5);
+        if (!countedNonStem.has(prefix)) {
+          sharedCount++;
+        }
+      }
+    }
+    return sharedCount;
+  };
+
+  // Build adjacency within 72h and cluster connected story components (max 10 items per dossier)
+  const adjacency: number[][] = ordered.map(() => []);
+  for (let i = 0; i < ordered.length; i++) {
+    for (let j = i + 1; j < ordered.length; j++) {
+      const diffHours = Math.abs(itemTimes[i] - itemTimes[j]) / (3600 * 1000);
+      if (!isNaN(diffHours) && diffHours > 72) continue;
+      if (countSharedTokens(i, j) >= 2) {
+        adjacency[i].push(j);
+        adjacency[j].push(i);
+      }
+    }
+  }
+
   const clusteredIndices = new Set<number>();
   const result: T[] = [];
 
-  for (let i = 0; i < items.length; i++) {
+  for (let i = 0; i < ordered.length; i++) {
     if (clusteredIndices.has(i)) continue;
-    const lead = { ...items[i] };
-    const leadTokens = itemTokens[i];
-    const pubLeadTime = new Date(lead.publishedAt).getTime();
+    clusteredIndices.add(i);
+    const lead = { ...ordered[i] };
     const corroborating: NonNullable<FeedItem['corroboratingSources']> = [
       ...(lead.corroboratingSources || [])
     ];
+    const seenPublishers = new Set<string>([
+      (lead.sourceReferences?.[0]?.publisher || lead.sourceDomain || '').toLowerCase(),
+      ...corroborating.map(c => (c.publisher || '').toLowerCase())
+    ]);
 
-    for (let j = i + 1; j < items.length; j++) {
+    const queue = [...adjacency[i]];
+    let clusterSize = 1;
+    while (queue.length > 0 && clusterSize < 10) {
+      const j = queue.shift()!;
       if (clusteredIndices.has(j)) continue;
-      const other = items[j];
-      const otherTokens = itemTokens[j];
-      const pubOtherTime = new Date(other.publishedAt).getTime();
+      const diffHours = Math.abs(itemTimes[i] - itemTimes[j]) / (3600 * 1000);
+      if (!isNaN(diffHours) && diffHours > 72) continue;
 
-      // Time proximity: within 48 hours
-      const diffHours = Math.abs(pubLeadTime - pubOtherTime) / (3600 * 1000);
-      if (!isNaN(diffHours) && diffHours > 48) continue;
-
-      // Count shared distinctive tokens (>= 2 distinctive entity matches within 48h triggers clustering)
-      let sharedCount = 0;
-      for (const tok of leadTokens) {
-        if (otherTokens.has(tok)) sharedCount++;
-      }
-
-      if (sharedCount >= 2) {
-        clusteredIndices.add(j);
-        const pubName = other.sourceReferences?.[0]?.publisher || other.sourceDomain || 'Weitere Quelle';
+      clusteredIndices.add(j);
+      clusterSize++;
+      const other = ordered[j];
+      const pubName = other.sourceReferences?.[0]?.publisher || other.sourceDomain || 'Weitere Quelle';
+      const pubNorm = pubName.toLowerCase();
+      if (!seenPublishers.has(pubNorm)) {
+        seenPublishers.add(pubNorm);
         corroborating.push({
           title: other.title,
           publisher: pubName,
           url: other.canonicalUrl || other.sourceReferences?.[0]?.originalUrl,
           publishedAt: other.publishedAt
         });
+      }
+      for (const nextIdx of adjacency[j]) {
+        if (!clusteredIndices.has(nextIdx)) {
+          queue.push(nextIdx);
+        }
       }
     }
 

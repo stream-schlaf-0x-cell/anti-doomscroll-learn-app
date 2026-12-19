@@ -28,6 +28,7 @@ import {
   fetchWikipediaBrightDiscoveries
 } from './brightWebAdapters';
 import { runTopicPremiumPipeline } from '../studio/topicPremiumPipeline';
+import { isYouTubeShortEntry } from './rssParser';
 
 export function extractYoutubeVideoId(rawUrl: string): string | null {
   if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -353,7 +354,15 @@ const CURATED_YOUTUBE_CHANNELS: readonly CuratedYoutubeChannelSeed[] = [
   { channelId: 'UCdcemy56JtVTrsFIOoqvV8g', name: 'Andrew Huang', language: 'en' },
   { channelId: 'UChnxLLvzviaR5NeKOevB8iQ', name: 'Red Means Recording', language: 'en' },
   { channelId: 'UCTpmmkp1E4nmZqWPS-dl5bg', name: 'Quanta Magazine', language: 'en' },
-  { channelId: 'UCjFqcJQXGZ6T6sxyFB-5i6A', name: 'Every Frame a Painting', language: 'en' }
+  { channelId: 'UCjFqcJQXGZ6T6sxyFB-5i6A', name: 'Every Frame a Painting', language: 'en' },
+  { channelId: 'UC7kIy8fZavEni8Gzl8NLjOQ', name: "Alex O'Connor", language: 'en' },
+  { channelId: 'UCW71hQg1kDxmFIfijA8dL0Q', name: 'Unsolicited Advice', language: 'en' },
+  { channelId: 'UC2PA-AKmVpU6NKCGtZq_rKQ', name: 'Philosophy Tube', language: 'en' },
+  { channelId: 'UCh_GQqobenO55IJ9sYZWndA', name: 'SRF Kultur Sternstunden', language: 'de' },
+  { channelId: 'UC1DTYW241WD64ah5BFWn4JA', name: 'Exurb1a', language: 'en' },
+  { channelId: 'UC-RA5BzE_BnZhf5iVdNF1hA', name: 'Loopop', language: 'en' },
+  { channelId: 'UCXUPKJO5MZQN11PqgIvyuvQ', name: 'Andrej Karpathy', language: 'en' },
+  { channelId: 'UCvBqzzvUBLCs8Y7Axb-jZew', name: 'Sixty Symbols', language: 'en' }
 ];
 
 export interface BrightWebFeedSpec {
@@ -1489,6 +1498,9 @@ export class SubchannelFlourishService {
       const resolvedChannelName = String(data.feed?.title || data.feed?.author || channel.name).trim() || channel.name;
       for (const rssItem of data.items.slice(0, 6)) {
         const link = String(rssItem?.link || '').trim();
+        const rawTitle = cleanYoutubeDiscoveryTitle(String(rssItem?.title || ''));
+        const rawDescription = cleanHtmlAndUrls(String(rssItem?.description || '')).slice(0, 900);
+        if (isYouTubeShortEntry(link, rawTitle, rawDescription)) continue;
         let videoId = extractYoutubeVideoId(link);
         if (!videoId && typeof rssItem?.guid === 'string') {
           const guidMatch = rssItem.guid.match(/yt:video:([a-zA-Z0-9_-]{11})/);
@@ -1496,8 +1508,7 @@ export class SubchannelFlourishService {
         }
         if (!videoId) continue;
 
-        const title = cleanYoutubeDiscoveryTitle(String(rssItem?.title || ''));
-        const rawDescription = cleanHtmlAndUrls(String(rssItem?.description || '')).slice(0, 900);
+        const title = rawTitle;
         const { iso, reliable } = parseFlexibleIsoDate(rssItem?.pubDate, nowIso);
         const author = String(rssItem?.author || resolvedChannelName).trim() || resolvedChannelName;
 

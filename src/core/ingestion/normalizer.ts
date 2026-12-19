@@ -122,6 +122,20 @@ export function generateContentHash(canonicalUrl: string, title: string, summary
   return pureJsSha256(normalizedInput);
 }
 
+function isMuseumOrVisualArchiveSource(source: RawFeedSource, entry: RawFeedEntry): boolean {
+  const hay = `${source.id} ${source.url} ${entry.link}`.toLowerCase();
+  return (
+    hay.includes('artic.edu') ||
+    hay.includes('clevelandart.org') ||
+    hay.includes('wikimedia.org') ||
+    hay.includes('rijksmuseum') ||
+    hay.includes('nga.gov') ||
+    hay.includes('moma.org') ||
+    hay.includes('guggenheim') ||
+    hay.includes('thisiscolossal')
+  );
+}
+
 function classifyFormatAndType(
   entry: RawFeedEntry,
   source: RawFeedSource,
@@ -135,7 +149,7 @@ function classifyFormatAndType(
   if (source.primaryTopic === 'youtube_gems' || source.id.startsWith('yt-')) {
     return { format: 'youtube_gem', type: 'deep_dive' };
   }
-  if (source.primaryTopic === 'art_aesthetics' && Boolean(entry.imageUrl)) {
+  if (source.primaryTopic === 'art_aesthetics' && Boolean(entry.imageUrl) && isMuseumOrVisualArchiveSource(source, entry)) {
     return { format: 'art_showcase', type: 'quick_insight' };
   }
   if (source.primaryTopic === 'book_mastery') {
@@ -515,7 +529,7 @@ export function normalizeFeedEntry(
         }
       : undefined;
 
-  const isTimelessFormat = format === 'meme' || format === 'art_showcase' || source.primaryTopic === 'memes_satire' || source.primaryTopic === 'art_aesthetics';
+  const isTimelessFormat = format === 'meme' || format === 'art_showcase' || source.primaryTopic === 'memes_satire';
   const isYoutubeSpecialist =
     format === 'youtube_gem' || source.primaryTopic === 'youtube_gems' || source.id.startsWith('yt-');
   const combinedForRouting = `${subtitle} ${feedText}`;
@@ -543,7 +557,13 @@ export function normalizeFeedEntry(
   const publicationDateReliable = entry.publicationDateReliable !== undefined
     ? (isTimelessFormat ? false : entry.publicationDateReliable)
     : (!isTimelessFormat);
-  const historicalYearOrEra = entry.historicalYearOrEra || (format === 'art_showcase' ? 'Klassisches Werk' : format === 'meme' ? 'Klassiker' : undefined);
+  const historicalYearOrEra =
+    entry.historicalYearOrEra ||
+    (format === 'art_showcase' && isMuseumOrVisualArchiveSource(source, entry)
+      ? 'Klassisches Werk'
+      : format === 'meme'
+      ? 'Klassiker'
+      : undefined);
 
   return {
     id: deterministicId,

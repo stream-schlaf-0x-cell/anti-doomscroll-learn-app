@@ -46,7 +46,6 @@ import {
   extractLoadedImageDimensions,
   isLowResolutionEditorialImage
 } from '../../core/utils/imageQuality';
-import { detectChannelArchetype } from '../../core/ingestion/subchannelFlourishService';
 import { SubchannelBadge } from './SubchannelBadge';
 import { formatRelativeTime } from '../../core/feed/feedPresentation';
 import { hivemindLearningService } from '../../core/learning/hivemindLearningService';
@@ -118,7 +117,7 @@ export interface FeedCardProps {
   cardWidth?: number;
   viewportWidth?: number;
   onToggleKurzCheck?(itemId?: string): void;
-  onInvestigateTopic?: (topic: TopicTag) => void;
+  onInvestigateTopic?: (topicOrSpace: TopicTag | string) => void;
   onDismissItem?: (item: ScoredFeedItem) => void;
   onOpenHivemindTrack?: (trackId: string) => void;
   onCompleteHivemindStep?: (trackId: string, itemId: string) => void;
@@ -504,13 +503,13 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
 
   // Determine whether this card is a 20-second quick card (readable in full right on the card)
   const isMemeCard = item.format === 'meme' || item.space === 'c/memes' || item.primaryTopic === 'memes_satire' || Boolean(item.memeMeta);
-  // Universal archetype detection: any visual_gallery channel renders artwork-first (never hardcoded to one channel)
-  const isVisualGalleryArchetype =
-    !isMemeCard &&
-    Boolean(item.imageUrl) &&
-    detectChannelArchetype({ handle: spaceName, primaryTopic: item.primaryTopic }) === 'visual_gallery';
-  const isArtCard = item.format === 'art_showcase' || isVisualGalleryArchetype || Boolean(item.artMeta);
   const isTrustedArtImage = isTrustedMuseumOrArtDomain(item.artMeta?.highResImageUrl || item.imageUrl);
+  const isArtCard =
+    !isMemeCard &&
+    (item.format === 'art_showcase' ||
+      item.sourceTrustLevel === 'museum_collection' ||
+      Boolean(item.artMeta) ||
+      isTrustedArtImage);
   const isQuick20sCard =
     !isArtCard &&
     (isMemeCard ||
@@ -782,7 +781,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
             space={spaceName}
             primaryTopic={item.primaryTopic as TopicTag}
             accentColor={item.space ? undefined : spaceColor}
-            onPress={() => onInvestigateTopic && onInvestigateTopic(item.primaryTopic)}
+            onPress={() => onInvestigateTopic && onInvestigateTopic(spaceName)}
           />
 
           {!hivemindTrackId && (

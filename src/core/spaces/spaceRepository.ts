@@ -202,6 +202,22 @@ export const DEFAULT_SUBCHANNELS: Subchannel[] = [
     pinned: false,
     antithesisPrompt: 'Wie verhindert man, dass didaktische Reduktion in triviale Verflachung kippt?',
     memberCount: 650
+  },
+  {
+    id: 'space-politics',
+    handle: 'c/gesellschaft_politik',
+    title: 'Gesellschaft & Politik',
+    description: 'Strukturelle Politik-, Rechts- und Demokratieanalysen jenseits kurzlebiger Empörung.',
+    icon: 'newspaper-outline',
+    flair: 'Gesellschaft & Politik',
+    primaryTopic: 'science_society',
+    accentColor: '#64748B',
+    isCustom: false,
+    createdAt: '2026-10-01T00:00:00.000Z',
+    pinned: false,
+    feedPriority: 'normal',
+    antithesisPrompt: 'Welche langfristigen institutionellen Folgen verbergen sich hinter der Tagesmeldung?',
+    memberCount: 1180
   }
 ];
 
@@ -221,7 +237,19 @@ const LEGACY_SPACE_ALIASES: Record<string, string> = {
   'c/klang': 'c/synth_alchemie',
   'c/buecher': 'c/books',
   'c/hebel': 'c/chancen',
-  'c/wissenschaft': 'c/serendipity'
+  'c/wissenschaft': 'c/serendipity',
+  'c/philosophy_ethics': 'c/dialektik',
+  'c/german_didactics': 'c/didaktik_labor',
+  'c/ai_apple': 'c/acceleration',
+  'c/contemplation_mind': 'c/kontemplation',
+  'c/science_society': 'c/serendipity',
+  'c/sound_synthesis': 'c/synth_alchemie',
+  'c/memes_satire': 'c/memes',
+  'c/youtube_gems': 'c/youtube',
+  'c/book_mastery': 'c/books',
+  'c/health_biohacking': 'c/health_longevity',
+  'c/opportunities_growth': 'c/chancen',
+  'c/art_aesthetics': 'c/kunst_galerie'
 };
 
 /**

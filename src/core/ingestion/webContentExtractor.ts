@@ -20,6 +20,7 @@ export interface HarvestedArticle {
   wordCount: number;
   estimatedReadingMinutes: number;
   imageUrl?: string;
+  isPaywalled?: boolean;
 }
 
 const BOILERPLATE_PATTERNS = [
@@ -35,7 +36,67 @@ const BOILERPLATE_PATTERNS = [
   /all\s+rights\s+reserved/i,
   /share\s+this\s+article/i,
   /sign\s+up\s+for\s+the\s+.*newsletter/i,
+  /^(?:login\s*logout|loginlogout|startseite|stellenmarkt|vpn\s*vergleich|impressum|datenschutz|mediadaten)$/i,
 ];
+
+const PAYWALL_URL_PATTERN = /\/(?:plus|paywall|abo|premium-artikel)\//i;
+const PAYWALL_HTML_MARKER_PATTERN =
+  /(?:Jetzt mit (?:SPIEGEL\+|SZ Plus|ZEIT\+|FAZ\+|LVZ\+) weiterlesen|Abonnieren Sie,?\s*um weiterzulesen|Subscribe to continue reading|class=["'][^"']*\bpaywall\b[^"']*["']|data-paywall)/i;
+
+interface SchemaOrgArticleMeta {
+  isAccessibleForFree?: boolean;
+  articleBody?: string;
+  headline?: string;
+}
+
+/**
+ * Extracts Schema.org JSON-LD metadata (inspired by kepano/defuddle) to detect
+ * `isAccessibleForFree: false` paywalls and structured articleBody cleanly.
+ */
+function extractSchemaOrgArticleMeta(html: string): SchemaOrgArticleMeta {
+  const result: SchemaOrgArticleMeta = {};
+  if (!html) return result;
+  const ldMatches = html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  for (const m of ldMatches) {
+    const rawJson = (m[1] || '').trim();
+    if (!rawJson) continue;
+    try {
+      const parsed: unknown = JSON.parse(rawJson);
+      const nodes: Record<string, unknown>[] = [];
+      const collect = (node: unknown) => {
+        if (Array.isArray(node)) {
+          node.forEach(collect);
+        } else if (node && typeof node === 'object') {
+          const obj = node as Record<string, unknown>;
+          nodes.push(obj);
+          if (Array.isArray(obj['@graph'])) {
+            obj['@graph'].forEach(collect);
+          }
+        }
+      };
+      collect(parsed);
+      for (const node of nodes) {
+        const accessible = node.isAccessibleForFree;
+        if (accessible === false || String(accessible).toLowerCase() === 'false') {
+          result.isAccessibleForFree = false;
+        } else if (accessible === true || String(accessible).toLowerCase() === 'true') {
+          if (result.isAccessibleForFree !== false) result.isAccessibleForFree = true;
+        }
+        if (!result.articleBody && typeof node.articleBody === 'string' && node.articleBody.trim().length > 100) {
+          result.articleBody = cleanText(node.articleBody);
+        }
+        if (!result.headline && typeof node.headline === 'string' && node.headline.trim()) {
+          result.headline = cleanText(node.headline);
+        }
+      }
+    } catch {
+      if (/"isAccessibleForFree"\s*:\s*(?:false|"false")/i.test(rawJson)) {
+        result.isAccessibleForFree = false;
+      }
+    }
+  }
+  return result;
+}
 
 const SITE_SUFFIX_PATTERN = /\s*(?:[-|–—]\s*(?:The Guardian|Spiegel|ZEIT ONLINE|Süddeutsche Zeitung|FAZ|NZZ|BBC News|Ars Technica|Wired|The Verge|Aeon|The Atlantic|New Yorker|Quanta Magazine|Nature|Scientific American)).*$/i;
 
@@ -133,8 +194,13 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     return createSyntheticFallback(sourceUrl, 'Fachbeitrag');
   }
 
-  // 0. Extract authentic og:image / twitter:image hero photo before stripping head tags
+  // 0. Extract authentic og:image / twitter:image hero photo & Schema.org JSON-LD metadata before stripping head tags
   const imageUrl = extractHeroImageFromHtml(html, sourceUrl);
+  const schemaMeta = extractSchemaOrgArticleMeta(html);
+  const isPaywalled =
+    schemaMeta.isAccessibleForFree === false ||
+    PAYWALL_URL_PATTERN.test(sourceUrl) ||
+    PAYWALL_HTML_MARKER_PATTERN.test(html);
 
   // 1. Extract title
   let title = '';
@@ -159,7 +225,7 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     title = slug.charAt(0).toUpperCase() + slug.slice(1);
   }
 
-  // 2. Remove script, style, nav, footer, header, aside, noscript, svg, form tags
+  // 2. Remove script, style, nav, footer, header, aside, noscript, svg, form tags & nav/menu/sidebar containers
   let cleaned = html
     .replace(/<script[\s\S]*?<\/script>/gi, '')
     .replace(/<style[\s\S]*?<\/style>/gi, '')
@@ -169,7 +235,11 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     .replace(/<aside[\s\S]*?<\/aside>/gi, '')
     .replace(/<form[\s\S]*?<\/form>/gi, '')
     .replace(/<svg[\s\S]*?<\/svg>/gi, '')
-    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '');
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, '')
+    .replace(
+      /<(div|section|ul|ol)\b[^>]*(?:class|id|role)=["'][^"']*(?:nav|menu|sidebar|breadcrumb|topbar|login|logout|stellenmarkt|paywall|cookie|newsletter|related|social|share)[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi,
+      ''
+    );
 
   // 3. Find main or article container if present
   const articleMatch = cleaned.match(/<article[\s\S]*?<\/article>/i) || cleaned.match(/<main[\s\S]*?<\/main>/i);
@@ -190,8 +260,9 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     const rawInner = cleanText(match[2]);
     if (rawInner.length < 3) continue;
 
-    // Check boilerplate patterns
+    // Check boilerplate patterns & short nav list fragments
     if (BOILERPLATE_PATTERNS.some(pat => pat.test(rawInner))) continue;
+    if (tag === 'li' && rawInner.split(/\s+/).length <= 3 && !/[.!?]$/.test(rawInner)) continue;
 
     if (tag === 'h1' || tag === 'h2') {
       markdownBlocks.push(`## ${rawInner}\n`);
@@ -208,12 +279,15 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     }
   }
 
-  // Handle plain text without HTML wrapper tags
+  // Handle plain text without HTML wrapper tags or Schema.org articleBody fallback when HTML is sparse
   if (rawParagraphs.length === 0) {
     const plain = cleanText(container);
     if (plain.length > 10 && !BOILERPLATE_PATTERNS.some(pat => pat.test(plain))) {
       rawParagraphs.push(plain);
       markdownBlocks.push(`${plain}\n`);
+    } else if (!isPaywalled && schemaMeta.articleBody) {
+      rawParagraphs.push(schemaMeta.articleBody);
+      markdownBlocks.push(`${schemaMeta.articleBody}\n`);
     }
   }
 
@@ -259,7 +333,8 @@ export function extractCleanArticleFromHtml(html: string, sourceUrl = ''): Harve
     fullMarkdownBody,
     wordCount,
     estimatedReadingMinutes,
-    ...(imageUrl ? { imageUrl } : {})
+    ...(imageUrl ? { imageUrl } : {}),
+    ...(isPaywalled ? { isPaywalled: true } : {})
   };
 }
 
@@ -317,7 +392,8 @@ export async function harvestWebPageContent(url: string, htmlFallback?: string):
                   fullMarkdownBody: parsed.fullMarkdownBody,
                   wordCount: typeof parsed.wordCount === 'number' ? parsed.wordCount : 0,
                   estimatedReadingMinutes: typeof parsed.estimatedReadingMinutes === 'number' ? parsed.estimatedReadingMinutes : 1,
-                  ...(validImageUrl ? { imageUrl: validImageUrl } : {})
+                  ...(validImageUrl ? { imageUrl: validImageUrl } : {}),
+                  ...(parsed.isPaywalled === true ? { isPaywalled: true } : {})
                 });
               }
               reject(new Error('Invalid JSON schema from scrapling_harvester'));

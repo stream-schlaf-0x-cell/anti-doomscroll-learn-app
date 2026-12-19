@@ -76,7 +76,21 @@ const BRIGHT_WEB_FLAGSHIP_TOKENS: readonly string[] = [
   'greatergood.berkeley.edu',
   'calnewport.com',
   'craigmod.com',
-  'robinsloan.com'
+  'robinsloan.com',
+  'stephango.com',
+  'maggieappleton.com',
+  'hillelwayne.com',
+  'idlewords.com',
+  'gwern.substack.com',
+  'eli.thegreenplace.net',
+  'robinrendle.com',
+  'samkriss.substack.com',
+  'henrikkarlsson.xyz',
+  'dynomight.net',
+  'ciechanow.ski',
+  'danluu.com',
+  'worksinprogress.co',
+  'asimov.press'
 ];
 
 const HTML_ENTITY_MAP: Record<string, string> = {

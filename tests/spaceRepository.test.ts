@@ -12,13 +12,14 @@ describe('SpaceRepository (Modular Reddit-like Subchannels)', () => {
     repo = new SpaceRepository(storage);
   });
 
-  it('loads all 12 default curated subchannels matching TOPIC_SPACE_MAP', async () => {
+  it('loads all 13 default curated subchannels matching TOPIC_SPACE_MAP plus c/gesellschaft_politik', async () => {
     const spaces = await repo.getAllSpaces();
-    assert.equal(spaces.length, 12);
+    assert.equal(spaces.length, 13);
     assert.ok(spaces.some(s => s.handle === 'c/dialektik'));
     assert.ok(spaces.some(s => s.handle === 'c/acceleration'));
     assert.ok(spaces.some(s => s.handle === 'c/synth_alchemie'));
     assert.ok(spaces.some(s => s.handle === 'c/serendipity'));
+    assert.ok(spaces.some(s => s.handle === 'c/gesellschaft_politik'));
   });
 
   it('creates a new custom subchannel on the go with sanitized handle', async () => {

@@ -36,7 +36,8 @@ import { ThemeColors, ThemePalette, getThemeColors } from '../../ui/theme';
 import { OpenWebHarvester } from '../ingestion/openWebHarvester';
 import { appearanceHistoryService, AppearanceRecord } from '../data/appearanceHistoryService';
 import { BackupService } from '../data/backupService';
-import { RaindropService } from '../raindrop/raindropService';
+import { RaindropService, RaindropSyncResult } from '../raindrop/raindropService';
+import { isYouTubeShortEntry } from '../ingestion/rssParser';
 import { FeatureModuleId, isFeatureEnabled } from '../modules/featureRegistry';
 import { loadScoutBriefing } from '../scout/geminiScoutService';
 import { refreshLocalEdition } from './localFeedRefresh';
@@ -367,6 +368,11 @@ interface AppContextValue {
   getPairingBundle: () => Promise<{ pairingCode: string; pairingUrl: string; qrDataUrl: string }>;
   scheduleCloudSyncPush: () => void;
   registerRenderedFeedIds?: (ids: string[]) => void;
+  importRaindropBookmarks: (options?: {
+    token?: string;
+    collectionId?: number;
+    saveToLibrary?: boolean;
+  }) => Promise<RaindropSyncResult>;
 }
 
 const DISMISSED_ITEMS_STORAGE_KEY = '@atem:dismissed_items:v1';
@@ -2006,6 +2012,141 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   }, [scheduleFeedRecompute]);
 
+  const importRaindropBookmarks = useCallback(
+    async (options?: { token?: string; collectionId?: number; saveToLibrary?: boolean }): Promise<RaindropSyncResult> => {
+      try {
+        const activeToken = (options?.token ?? (await RaindropService.getStoredToken()) ?? '').trim();
+        if (!activeToken) {
+          return {
+            success: false,
+            collections: [],
+            importedItems: [],
+            derivedInterests: {},
+            boostedDomains: [],
+            error: 'Bitte gib zuerst einen Raindrop.io API-Token ein (oder „demo“ zum Testen).'
+          };
+        }
+
+        const verification = await RaindropService.verifyToken(activeToken);
+        if (!verification.success) {
+          return {
+            success: false,
+            collections: [],
+            importedItems: [],
+            derivedInterests: {},
+            boostedDomains: [],
+            error: verification.error || 'Token konnte nicht verifiziert werden.'
+          };
+        }
+
+        await RaindropService.setStoredToken(activeToken);
+
+        const [collections, rawBookmarks] = await Promise.all([
+          RaindropService.getCollections(activeToken),
+          RaindropService.getRaindrops(activeToken, options?.collectionId ?? 0, 40)
+        ]);
+
+        const nonShortBookmarks = rawBookmarks.filter(
+          b => !isYouTubeShortEntry(b.link, b.title, b.excerpt)
+        );
+        const convertedItems = nonShortBookmarks.map((b, idx) =>
+          RaindropService.convertRaindropToFeedItem(b, idx)
+        );
+
+        const existingItems = feedRepository.getAllItems?.() ?? [];
+        const existingIds = new Set(existingItems.map(i => i.id));
+        const existingUrls = new Set(
+          existingItems
+            .map(i => (i.canonicalUrl || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+        const freshItems = convertedItems.filter(it => {
+          const urlKey = (it.canonicalUrl || '').trim().toLowerCase();
+          return !existingIds.has(it.id) && (!urlKey || !existingUrls.has(urlKey));
+        });
+
+        if (freshItems.length > 0) {
+          feedRepository.addItems?.(freshItems, {
+            operationType: 'manual_refresh',
+            pinInserted: false,
+            preCurated: true
+          });
+        }
+
+        if (options?.saveToLibrary !== false && convertedItems.length > 0) {
+          for (const item of convertedItems) {
+            const existingSaved = latestSavedArticlesRef.current.some(a => a.id === item.id);
+            if (!existingSaved) {
+              const updatedInt = await libraryRepository.saveArticle(item);
+              setSavedArticles(prev => (prev.some(a => a.id === item.id) ? prev : [item, ...prev]));
+              setInteractions(prev => {
+                const next = { ...prev, [item.id]: updatedInt };
+                latestInteractionsRef.current = next;
+                return next;
+              });
+            }
+          }
+        }
+
+        const derived = RaindropService.deriveProfileFromRaindrop(nonShortBookmarks);
+        const committed = await userProfileRepository.updateProfile(curr => {
+          const nextDerivedWeights: Record<string, number> = { ...(curr.derivedWeights || {}) };
+          for (const [topic, weight] of Object.entries(derived.interests)) {
+            if (typeof weight !== 'number') continue;
+            const baseline =
+              typeof nextDerivedWeights[topic] === 'number'
+                ? nextDerivedWeights[topic]
+                : curr.explicitInterests?.[topic as TopicTag] ?? 0.5;
+            const blended = Math.max(0.05, Math.min(0.95, baseline * 0.75 + weight * 0.25));
+            nextDerivedWeights[topic] = Math.round(blended * 100) / 100;
+          }
+
+          const nextBoostedDomains: Record<string, number> = {
+            ...(curr.feedbackMemory?.boostedDomains || {})
+          };
+          for (const dom of derived.boostedDomains) {
+            if (dom && dom !== 'raindrop.io') {
+              nextBoostedDomains[dom] = Math.max(1, (nextBoostedDomains[dom] || 0) + 1);
+            }
+          }
+
+          return {
+            ...curr,
+            derivedWeights: nextDerivedWeights,
+            feedbackMemory: {
+              ...curr.feedbackMemory,
+              boostedDomains: nextBoostedDomains
+            }
+          };
+        });
+
+        latestProfileRef.current = committed;
+        setProfile(committed);
+        await scheduleFeedRecompute(committed, latestInteractionsRef.current);
+
+        return {
+          success: true,
+          user: verification.user,
+          collections,
+          importedItems: freshItems.length > 0 ? freshItems : convertedItems,
+          derivedInterests: derived.interests,
+          boostedDomains: derived.boostedDomains
+        };
+      } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : 'Raindrop-Import fehlgeschlagen.';
+        return {
+          success: false,
+          collections: [],
+          importedItems: [],
+          derivedInterests: {},
+          boostedDomains: [],
+          error: message
+        };
+      }
+    },
+    [scheduleFeedRecompute]
+  );
+
   const updateReadingPrefOptimistic = useCallback(async (
     patch: Partial<UserProfile['readingPreferences']>,
     errorLabel: string
@@ -2259,7 +2400,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       applyPairingCode,
       getPairingBundle,
       scheduleCloudSyncPush,
-      registerRenderedFeedIds
+      registerRenderedFeedIds,
+      importRaindropBookmarks
     }),
     [
       isHydrated,
@@ -2362,7 +2504,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       applyPairingCode,
       getPairingBundle,
       scheduleCloudSyncPush,
-      registerRenderedFeedIds
+      registerRenderedFeedIds,
+      importRaindropBookmarks
     ]
   );
 

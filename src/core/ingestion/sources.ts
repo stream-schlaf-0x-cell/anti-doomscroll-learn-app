@@ -5349,6 +5349,200 @@ const ACTIVE_CORE_SOURCES: RawFeedSource[] = [
     "defaultEvidenceTier": "publisher_excerpt",
     "defaultAuthor": "Zvi Mowshowitz",
     "language": "en"
+  },
+  {
+    "id": "kepano-steph-ango",
+    "name": "Steph Ango (Kepano – Tools for Thought)",
+    "url": "https://stephango.com/feed.xml",
+    "primaryTopic": "ai_apple",
+    "topics": ["ai_apple", "contemplation_mind", "book_mastery"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Steph Ango",
+    "language": "en"
+  },
+  {
+    "id": "maggie-appleton",
+    "name": "Maggie Appleton (Digital Garden & Epistemic Tools)",
+    "url": "https://maggieappleton.com/rss.xml",
+    "primaryTopic": "ai_apple",
+    "topics": ["ai_apple", "german_didactics", "art_aesthetics"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Maggie Appleton",
+    "language": "en"
+  },
+  {
+    "id": "eli-bendersky",
+    "name": "Eli Bendersky (Systems & Book Notes)",
+    "url": "https://eli.thegreenplace.net/feeds/all.atom.xml",
+    "primaryTopic": "ai_apple",
+    "topics": ["ai_apple", "book_mastery"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Eli Bendersky",
+    "language": "en"
+  },
+  {
+    "id": "hillel-wayne",
+    "name": "Hillel Wayne (Formal Logic & Engineering)",
+    "url": "https://www.hillelwayne.com/post/index.xml",
+    "primaryTopic": "ai_apple",
+    "topics": ["ai_apple", "philosophy_ethics"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Hillel Wayne",
+    "language": "en"
+  },
+  {
+    "id": "gwern-changelog",
+    "name": "Gwern Branwen (Empirical Essays & Research)",
+    "url": "https://gwern.substack.com/feed",
+    "primaryTopic": "philosophy_ethics",
+    "topics": ["philosophy_ethics", "science_society", "ai_apple"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Gwern Branwen",
+    "language": "en",
+    "isChallengingPerspective": true
+  },
+  {
+    "id": "maciej-ceglowski",
+    "name": "Idle Words (Maciej Cegłowski)",
+    "url": "https://idlewords.com/index.xml",
+    "primaryTopic": "science_society",
+    "topics": ["science_society", "philosophy_ethics"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Maciej Cegłowski",
+    "language": "en",
+    "isChallengingPerspective": true
+  },
+  {
+    "id": "robin-rendle",
+    "name": "Robin Rendle (Design, Typography & Culture)",
+    "url": "https://robinrendle.com/feed.xml",
+    "primaryTopic": "art_aesthetics",
+    "topics": ["art_aesthetics", "book_mastery"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Robin Rendle",
+    "language": "en"
+  },
+  {
+    "id": "seth-godin",
+    "name": "Seth Godin (Creative Practice)",
+    "url": "https://seths.blog/feed/",
+    "primaryTopic": "opportunities_growth",
+    "topics": ["opportunities_growth", "contemplation_mind"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Seth Godin",
+    "language": "en"
+  },
+  {
+    "id": "sam-kriss-essays",
+    "name": "Numb at the Lodge (Sam Kriss)",
+    "url": "https://samkriss.substack.com/feed",
+    "primaryTopic": "book_mastery",
+    "topics": ["book_mastery", "philosophy_ethics"],
+    "defaultEvidenceTier": "permitted_full_text",
+    "defaultAuthor": "Sam Kriss",
+    "language": "en",
+    "isChallengingPerspective": true
+  },
+  {
+    "id": "yt-alex-oconnor",
+    "name": "Alex O'Connor (Philosophy & Ethics)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC7kIy8fZavEni8Gzl8NLjOQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "philosophy_ethics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Alex O'Connor",
+    "language": "en",
+    "isChallengingPerspective": true
+  },
+  {
+    "id": "yt-unsolicited-advice",
+    "name": "Unsolicited Advice (Philosophy Video-Essays)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCW71hQg1kDxmFIfijA8dL0Q",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "philosophy_ethics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Unsolicited Advice",
+    "language": "en"
+  },
+  {
+    "id": "yt-philosophy-tube",
+    "name": "Philosophy Tube",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC2PA-AKmVpU6NKCGtZq_rKQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "philosophy_ethics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Abigail Thorn",
+    "language": "en"
+  },
+  {
+    "id": "yt-srf-sternstunden",
+    "name": "SRF Kultur Sternstunden (Philosophie)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCh_GQqobenO55IJ9sYZWndA",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "philosophy_ethics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "SRF Kultur",
+    "language": "de"
+  },
+  {
+    "id": "yt-exurb1a",
+    "name": "Exurb1a (Philosophy & Sci-Fi Essays)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC1DTYW241WD64ah5BFWn4JA",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "philosophy_ethics", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Exurb1a",
+    "language": "en"
+  },
+  {
+    "id": "yt-loopop",
+    "name": "Loopop (Synthesizers & Electronic Music)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC-RA5BzE_BnZhf5iVdNF1hA",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "sound_synthesis"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Loopop",
+    "language": "en"
+  },
+  {
+    "id": "yt-red-means-recording",
+    "name": "Red Means Recording (Modular & Synths)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UChnxLLvzviaR5NeKOevB8iQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "sound_synthesis"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Jeremy Blake",
+    "language": "en"
+  },
+  {
+    "id": "yt-andrej-karpathy",
+    "name": "Andrej Karpathy (AI & Neural Networks)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCXUPKJO5MZQN11PqgIvyuvQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "ai_apple"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Andrej Karpathy",
+    "language": "en"
+  },
+  {
+    "id": "yt-sixty-symbols",
+    "name": "Sixty Symbols (Physics & Astronomy)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCvBqzzvUBLCs8Y7Axb-jZew",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "University of Nottingham",
+    "language": "en"
+  },
+  {
+    "id": "yt-lemmino",
+    "name": "LEMMiNO (Documentary Video-Essays)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCRcgy6GzDeccI7dkbbBna3Q",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "LEMMiNO",
+    "language": "en"
   }
 ];
 

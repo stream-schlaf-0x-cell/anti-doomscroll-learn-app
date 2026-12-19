@@ -229,8 +229,8 @@ test('Bloomscroll Polish V4.1 — Eliminate the 8 Live iPhone Stumbling Blocks',
     assert.ok(!sanitized.title.includes('– podcast'), 'Must strip "– podcast" suffix');
     assert.notEqual(sanitized.space, 'c/books', 'Political article must never be in c/books');
     assert.notEqual(sanitized.primaryTopic, 'book_mastery', 'Political article must never be in book_mastery');
-    assert.equal(sanitized.space, 'c/dialektik', 'Political article must be routed to c/dialektik');
-    assert.equal(sanitized.primaryTopic, 'philosophy_ethics', 'Political article must be routed to philosophy_ethics');
+    assert.equal(sanitized.space, 'c/gesellschaft_politik', 'Political article must be routed to c/gesellschaft_politik');
+    assert.equal(sanitized.primaryTopic, 'science_society', 'Political article must be routed to science_society');
     assert.ok(!sanitized.feedText.includes('Read by Sam Peter Jackson'), 'Boilerplate must be stripped from sanitized feedText');
     assert.ok(!sanitized.feedText.includes('Support the Guardian today'), 'Support prompt must be stripped from sanitized feedText');
     assert.ok(!sanitized.feedText.includes('Kernperspektive zu'), 'Must never inject synthetic filler templates for short stubs');
@@ -242,7 +242,7 @@ test('Bloomscroll Polish V4.1 — Eliminate the 8 Live iPhone Stumbling Blocks',
       const snapshotItems: FeedItem[] = Array.isArray(parsedSnapshot) ? parsedSnapshot : (parsedSnapshot.items || []);
       const habeckInSnapshot = snapshotItems.find(i => i.id === 'fc-the-guardian-longreads-robert-habeck');
       if (habeckInSnapshot) {
-        assert.equal(habeckInSnapshot.space, 'c/dialektik', 'Habeck in feed-snapshot.json must be in c/dialektik');
+        assert.equal(habeckInSnapshot.space, 'c/gesellschaft_politik', 'Habeck in feed-snapshot.json must be in c/gesellschaft_politik');
         assert.ok(!habeckInSnapshot.feedText.includes('Read by Sam Peter Jackson'), 'Habeck text must be clean');
       }
     }

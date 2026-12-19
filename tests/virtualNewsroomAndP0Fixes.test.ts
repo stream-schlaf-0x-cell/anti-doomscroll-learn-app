@@ -117,7 +117,7 @@ describe('Virtual Newsroom & iPhone P0 Fixes Test Suite', () => {
     assert.ok(!isPoliticalOrProtestNews('Neue Entdeckung im James-Webb-Weltraumteleskop über Galaxienentstehung'));
   });
 
-  it('WP 3: sanitizeCuratedFeedItem strictly re-routes protest/political news away from c/serendipity to c/dialektik', () => {
+  it('WP 3: sanitizeCuratedFeedItem strictly re-routes protest/political news away from c/serendipity to c/gesellschaft_politik', () => {
     const protestItem = createMockFeedItem('protest-1', {
       title: 'Bundesweite Jugendproteste - Zehntausende demonstrieren friedlich',
       space: 'c/serendipity'
@@ -126,7 +126,7 @@ describe('Virtual Newsroom & iPhone P0 Fixes Test Suite', () => {
     const sanitized = sanitizeCuratedFeedItem(protestItem);
     assert.notEqual(sanitized.space, 'c/serendipity', 'Protest news must never stay in c/serendipity');
     assert.notEqual(sanitized.space, 'c/kunst_galerie', 'Protest news must never stay in c/kunst_galerie');
-    assert.equal(sanitized.space, 'c/dialektik', 'Protest news must be routed to c/dialektik');
+    assert.equal(sanitized.space, 'c/gesellschaft_politik', 'Protest news must be routed to c/gesellschaft_politik');
   });
 
   // WP 5: Pin-to-Top Guarantee for Manual Pipeline Runs

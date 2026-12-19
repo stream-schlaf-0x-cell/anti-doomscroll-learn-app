@@ -1244,8 +1244,8 @@ export function rankBloomScrollFeed(
     const lastCard = pos > 0 ? selected[pos - 1] : null;
     const secondLastCard = pos > 1 ? selected[pos - 2] : null;
     const freshInWindow10 = window10.filter(isFresh48hItem).length;
-    const targetFreshIn10 = Math.ceil(Math.min(10, window10.length + 1) * 0.70);
-    const needsFreshAnchor = freshInWindow10 < targetFreshIn10 && remaining.some(isFresh48hItem);
+    const targetFreshIn10 = Math.ceil(Math.min(10, window10.length + 1) * 0.45);
+    const needsFreshAnchor = pos >= 1 && freshInWindow10 < targetFreshIn10 && remaining.some(isFresh48hItem);
 
     // Count publishers & spaces in the last 30 cards
     const pubCounts30 = new Map<string, number>();
@@ -1267,6 +1267,9 @@ export function rankBloomScrollFeed(
     let challengingCount30 = 0;
     let artCount30 = 0;
     let memeCount30 = 0;
+    let politicsCount30 = 0;
+    let saxonyCount30 = 0;
+    let ytCount30 = 0;
     for (const s of window30) {
       topicCounts30.set(s.primaryTopic, (topicCounts30.get(s.primaryTopic) || 0) + 1);
       if (s.isTeachingRelated || s.primaryTopic === 'german_didactics') teachingCount30++;
@@ -1275,8 +1278,13 @@ export function rankBloomScrollFeed(
       if (s.primaryTopic === 'memes_satire' || s.format === 'meme' || s.format === 'comic' || getEffectiveSpaceHandle(s) === 'c/memes') {
         memeCount30++;
       }
+      if (getEffectiveSpaceHandle(s) === 'c/gesellschaft_politik') politicsCount30++;
+      if (matchesSaxonyRegion(s)) saxonyCount30++;
+      if (getEffectiveSpaceHandle(s) === 'c/youtube' || s.format === 'youtube_gem') ytCount30++;
     }
     const aiCount30 = topicCounts30.get('ai_apple') || 0;
+    const recent6HasPolitics = recentWindow.some(x => getEffectiveSpaceHandle(x) === 'c/gesellschaft_politik');
+    const recentYtCount = recentWindow.filter(x => getEffectiveSpaceHandle(x) === 'c/youtube' || x.format === 'youtube_gem').length;
 
     const lastRhythm = lastCard ? getCardRhythmFormat(lastCard) : null;
     const lastPub = lastCard ? getNormalizedPublisherKey(lastCard) : null;
@@ -1297,11 +1305,12 @@ export function rankBloomScrollFeed(
     for (let i = 0; i < evalLimit; i++) {
       candidateIndices.push(i);
     }
-    if (challengingCount30 < 2 || teachingCount30 < 2 || aiCount30 < 3 || memeCount30 < 2) {
+    if (challengingCount30 < 2 || teachingCount30 < 2 || aiCount30 < 3 || memeCount30 < 2 || ytCount30 < 3) {
       let extraChall = 0;
       let extraTeach = 0;
       let extraAi = 0;
       let extraMeme = 0;
+      let extraYt = 0;
       for (let i = evalLimit; i < remaining.length; i++) {
         const c = remaining[i];
         if (challengingCount30 < 2 && c.isChallengingPerspective && extraChall < 10) {
@@ -1320,8 +1329,15 @@ export function rankBloomScrollFeed(
         ) {
           candidateIndices.push(i);
           extraMeme++;
+        } else if (
+          ytCount30 < 3 &&
+          (getEffectiveSpaceHandle(c) === 'c/youtube' || c.format === 'youtube_gem') &&
+          extraYt < 6
+        ) {
+          candidateIndices.push(i);
+          extraYt++;
         }
-        if (extraChall >= 10 && extraTeach >= 10 && extraAi >= 10 && extraMeme >= 4) break;
+        if (extraChall >= 10 && extraTeach >= 10 && extraAi >= 10 && extraMeme >= 4 && extraYt >= 6) break;
       }
     }
 
@@ -1339,11 +1355,27 @@ export function rankBloomScrollFeed(
       const isCandAgg = isAggregatorItem(cand);
       const isLastArd = lastCard ? isArdSource(lastCard) : false;
 
-      let utility = (cand.score || 0.7) * 2.5;
+      let utility = (cand.score || 0.7) * 4.2;
 
-      // 0. Main-feed choreography: strictly avoid consecutive identical space & cap aggregators
+      // 0. Main-feed choreography: strictly avoid consecutive identical space & cap aggregators + daily politics
       if (lastSpace && candSpace === lastSpace) {
         utility -= 300.0;
+      }
+      if (candSpace === 'c/gesellschaft_politik') {
+        if (recent6HasPolitics) {
+          utility -= 45.0;
+        }
+        if (politicsCount30 >= 4) {
+          utility -= 90.0;
+        }
+      }
+      const isCandYt = candSpace === 'c/youtube' || cand.format === 'youtube_gem';
+      if (isCandYt) {
+        if (recentYtCount >= 1) {
+          utility -= 2.0;
+        } else if (ytCount30 < 4 && pos >= 2) {
+          utility += 1.35;
+        }
       }
       if (isCandAgg && recent3HasAggregator) {
         utility -= 220.0;
@@ -1392,9 +1424,13 @@ export function rankBloomScrollFeed(
         utility += 0.08;
       }
 
-      // Regional Saxony (Dresden / Leipzig) boost
+      // Regional Saxony (Dresden / Leipzig) boost — capped at <= 3 per 30 cards so local notices stay balanced
       if (matchesSaxonyRegion(cand)) {
-        utility += 0.05;
+        if (saxonyCount30 >= 3) {
+          utility -= 35.0;
+        } else {
+          utility += 0.05;
+        }
       }
 
       // Permanent Seen Quarantine Penalty & Pre-2016 Archive Demotion (Pillar 4)
@@ -1539,16 +1575,18 @@ export function rankBloomScrollFeed(
         candAgeHours <= 48;
 
       if (candIsFresh48h) {
-        utility += candAgeHours <= 24 ? 1.85 : 1.15;
+        utility += candAgeHours <= 24 ? 0.75 : 0.45;
         if (needsFreshAnchor) {
-          utility += 2.25;
+          utility += 0.85;
         }
       } else if (!isArtShowcaseItem(cand) && cand.format !== 'meme') {
         if (needsFreshAnchor) {
-          utility -= 1.60;
+          utility -= 0.55;
+        } else if ((cand.score || 0) >= 0.78 && (cand.wordCount || 0) >= 220) {
+          // Earned Deep-Essay Slot for genuinely substantive 3-14d reads
+          utility += 0.95;
         } else if ((cand.score || 0) >= 0.82 && (cand.wordCount || 0) >= 140) {
-          // Earned 30% Deep-Essay Slot for genuinely high-relevance 3-14d essays
-          utility += 0.85;
+          utility += 0.65;
         }
       }
 

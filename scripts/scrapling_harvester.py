@@ -27,13 +27,56 @@ import urllib.request
 import urllib.error
 import urllib.parse
 
-# Gracefully try importing scrapling
+# Gracefully try importing scrapling & trafilatura
 HAS_SCRAPLING = False
 try:
     from scrapling.fetchers import Fetcher
     HAS_SCRAPLING = True
 except Exception:
     HAS_SCRAPLING = False
+
+HAS_TRAFILATURA = False
+try:
+    import trafilatura
+    HAS_TRAFILATURA = True
+except Exception:
+    HAS_TRAFILATURA = False
+
+
+SKIP_CLASS_TOKENS = (
+    'cookie', 'banner', 'advert', 'sponsor', 'nav-', 'navbar', 'navigation',
+    'footer-', 'modal', 'popup', 'newsletter', 'menu', 'sidebar', 'breadcrumb',
+    'topbar', 'login', 'logout', 'auth', 'account', 'stellenmarkt', 'paywall',
+    'related', 'social', 'share', 'widget'
+)
+
+MENU_NOISE_LINE_PATTERN = re.compile(
+    r"^(?:login\s*logout|loginlogout|startseite|stellenmarkt|vpn\s*vergleich|impressum|datenschutz|mediadaten|abonnieren|anmelden|registrieren|menü|navigation|suche)$",
+    re.IGNORECASE
+)
+
+PAYWALL_URL_PATTERN = re.compile(r"/(?:plus|paywall|abo|premium-artikel)/", re.IGNORECASE)
+PAYWALL_JSONLD_FALSE_PATTERN = re.compile(
+    r'"isAccessibleForFree"\s*:\s*(?:false|"false")',
+    re.IGNORECASE
+)
+PAYWALL_HTML_MARKER_PATTERN = re.compile(
+    r'(?:Jetzt mit (?:SPIEGEL\+|SZ Plus|ZEIT\+|FAZ\+|LVZ\+) weiterlesen|Abonnieren Sie,?\s*um weiterzulesen|Subscribe to continue reading|class=["\'][^"\']*\bpaywall\b[^"\']*["\']|data-paywall)',
+    re.IGNORECASE
+)
+
+
+def detect_paywall_in_html(url: str, html_content: str) -> bool:
+    """Detects official Schema.org isAccessibleForFree: false or explicit paywall markers."""
+    if PAYWALL_URL_PATTERN.search(url or ""):
+        return True
+    if not html_content:
+        return False
+    if PAYWALL_JSONLD_FALSE_PATTERN.search(html_content):
+        return True
+    if PAYWALL_HTML_MARKER_PATTERN.search(html_content):
+        return True
+    return False
 
 
 # Boilerplate & clutter patterns to strip
@@ -63,13 +106,15 @@ class SimpleHtmlContentExtractor(HTMLParser):
     Standard-library HTML parser that extracts structured Markdown text
     from article/main containers, skipping clutter (nav, footer, script, etc.).
     """
-    def __init__(self):
+    def __init__(self, require_article_container: bool = False):
         super().__init__()
         self.title = ""
+        self._require_article_container = require_article_container
         self._in_title = False
         self._in_article = False
         self._article_depth = 0
         self._skip_depth = 0
+        self._skip_tag_stack: List[str] = []
         self._current_tag = ""
         self._tag_stack = []
         self._buffer: List[str] = []
@@ -84,12 +129,14 @@ class SimpleHtmlContentExtractor(HTMLParser):
         # Check skip tags
         if tag in ('script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'svg', 'noscript', 'dialog', 'button'):
             self._skip_depth += 1
+            self._skip_tag_stack.append(tag)
             return
 
         # Check skip classes / roles
         class_str = (attrs_dict.get('class', '') + ' ' + attrs_dict.get('id', '') + ' ' + attrs_dict.get('role', '')).lower()
-        if any(bad in class_str for bad in ('cookie', 'banner', 'advert', 'sponsor', 'nav-', 'footer-', 'modal', 'popup', 'newsletter')):
+        if any(bad in class_str for bad in SKIP_CLASS_TOKENS):
             self._skip_depth += 1
+            self._skip_tag_stack.append(tag)
             return
 
         if tag == 'title' and not self.title:
@@ -100,19 +147,24 @@ class SimpleHtmlContentExtractor(HTMLParser):
             return
 
         # Content root detection
-        if tag in ('article', 'main') or attrs_dict.get('role') == 'main' or 'article-body' in class_str:
+        if tag in ('article', 'main') or attrs_dict.get('role') == 'main' or 'article-body' in class_str or 'entry-content' in class_str:
             self._article_depth += 1
             self._in_article = True
 
         if tag in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'li'):
+            if self._require_article_container and not self._in_article:
+                return
             self._flush_buffer()
             self._current_tag = tag
 
     def handle_endtag(self, tag: str):
         tag = tag.lower()
-        if tag in ('script', 'style', 'nav', 'header', 'footer', 'aside', 'form', 'svg', 'noscript', 'dialog', 'button'):
+        if self._skip_tag_stack and self._skip_tag_stack[-1] == tag:
+            self._skip_tag_stack.pop()
             if self._skip_depth > 0:
                 self._skip_depth -= 1
+            if self._tag_stack and self._tag_stack[-1] == tag:
+                self._tag_stack.pop()
             return
 
         if tag == 'title':
@@ -129,7 +181,8 @@ class SimpleHtmlContentExtractor(HTMLParser):
                 self._in_article = False
 
         if tag in ('h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'blockquote', 'li'):
-            self._flush_buffer()
+            if not self._require_article_container or self._in_article:
+                self._flush_buffer()
             self._current_tag = ""
 
         if self._tag_stack and self._tag_stack[-1] == tag:
@@ -141,6 +194,9 @@ class SimpleHtmlContentExtractor(HTMLParser):
             return
 
         if self._skip_depth > 0:
+            return
+
+        if self._require_article_container and not self._in_article:
             return
 
         text = data.strip()
@@ -161,11 +217,15 @@ class SimpleHtmlContentExtractor(HTMLParser):
         if len(cleaned) < 3:
             return
 
-        # Filter out common advertisement or boilerplate lines
+        # Filter out common advertisement, menu clutter, or boilerplate lines
+        if MENU_NOISE_LINE_PATTERN.match(cleaned):
+            return
         if any(pat.search(cleaned) for pat in BOILERPLATE_PATTERNS):
             return
 
         tag = self._current_tag or 'p'
+        if tag == 'li' and len(cleaned.split()) <= 3 and not re.search(r'[.!?]$', cleaned):
+            return
         self.blocks.append({'type': tag, 'text': cleaned})
         if tag in ('p', 'blockquote'):
             self.raw_text_paragraphs.append(cleaned)
@@ -333,12 +393,21 @@ def clean_title(raw_title: str) -> str:
 
 
 def build_dual_tier_content(url: str, html_content: str) -> Dict[str, Any]:
-    """Parses HTML into Tier A (Essence), Tier B (Full Markdown Body), and authentic hero imageUrl."""
-    parser = SimpleHtmlContentExtractor()
+    """Parses HTML into Tier A (Essence), Tier B (Full Markdown Body), authentic hero imageUrl, and isPaywalled."""
+    is_paywalled = detect_paywall_in_html(url, html_content)
+    has_article_root = bool(re.search(r"<(?:article|main)\b|role=[\"']main[\"']", html_content or "", re.IGNORECASE))
+    parser = SimpleHtmlContentExtractor(require_article_container=has_article_root)
     try:
         parser.feed(html_content)
     except Exception:
         pass
+
+    if has_article_root and len(parser.raw_text_paragraphs) == 0:
+        parser = SimpleHtmlContentExtractor(require_article_container=False)
+        try:
+            parser.feed(html_content)
+        except Exception:
+            pass
 
     image_url = extract_hero_image_url(html_content, url)
 
@@ -348,32 +417,57 @@ def build_dual_tier_content(url: str, html_content: str) -> Dict[str, Any]:
         slug = url.split('/')[-1].split('?')[0].replace('-', ' ').replace('_', ' ')
         title = slug.capitalize() or "Veröffentlichter Fachbeitrag"
 
-    # Assemble structured Markdown body from authentic extracted blocks only
-    markdown_lines: List[str] = []
-    if title and parser.blocks:
-        markdown_lines.append(f"# {title}\n")
+    full_markdown_body = ""
+    trafilatura_paragraphs: List[str] = []
+    if HAS_TRAFILATURA and html_content and not is_paywalled:
+        try:
+            extracted_md = trafilatura.extract(
+                html_content,
+                url=url,
+                output_format="markdown",
+                favor_precision=True,
+                include_comments=False,
+                include_tables=False,
+                include_links=True,
+            )
+            if extracted_md and len(extracted_md.strip()) > 120:
+                full_markdown_body = extracted_md.strip()
+                trafilatura_paragraphs = [
+                    p.strip()
+                    for p in full_markdown_body.split("\n\n")
+                    if p.strip() and not p.strip().startswith("#") and not MENU_NOISE_LINE_PATTERN.match(p.strip())
+                ]
+        except Exception:
+            full_markdown_body = ""
 
-    for block in parser.blocks:
-        b_type = block['type']
-        b_text = block['text']
-        if b_type == 'h1':
-            markdown_lines.append(f"## {b_text}\n")
-        elif b_type in ('h2', 'h3'):
-            markdown_lines.append(f"### {b_text}\n")
-        elif b_type in ('h4', 'h5', 'h6'):
-            markdown_lines.append(f"#### {b_text}\n")
-        elif b_type == 'blockquote':
-            markdown_lines.append(f"> {b_text}\n")
-        elif b_type == 'li':
-            markdown_lines.append(f"- {b_text}")
-        else:
-            markdown_lines.append(f"{b_text}\n")
+    # Assemble structured Markdown body from authentic extracted blocks when trafilatura is unavailable/empty
+    if not full_markdown_body:
+        markdown_lines: List[str] = []
+        if title and parser.blocks:
+            markdown_lines.append(f"# {title}\n")
 
-    full_markdown_body = "\n".join(markdown_lines).strip()
+        for block in parser.blocks:
+            b_type = block['type']
+            b_text = block['text']
+            if b_type == 'h1':
+                markdown_lines.append(f"## {b_text}\n")
+            elif b_type in ('h2', 'h3'):
+                markdown_lines.append(f"### {b_text}\n")
+            elif b_type in ('h4', 'h5', 'h6'):
+                markdown_lines.append(f"#### {b_text}\n")
+            elif b_type == 'blockquote':
+                markdown_lines.append(f"> {b_text}\n")
+            elif b_type == 'li':
+                markdown_lines.append(f"- {b_text}")
+            else:
+                markdown_lines.append(f"{b_text}\n")
+
+        full_markdown_body = "\n".join(markdown_lines).strip()
 
     # Tier A: Essence Text (4–6 authentic sentences from top paragraphs; never fabricated)
     extracted_sentences: List[str] = []
-    for para in parser.raw_text_paragraphs:
+    source_paragraphs = trafilatura_paragraphs or parser.raw_text_paragraphs
+    for para in source_paragraphs:
         # Split on sentence boundaries
         sents = re.split(r'(?<=[.!?])\s+', para)
         for s in sents:
@@ -407,7 +501,8 @@ def build_dual_tier_content(url: str, html_content: str) -> Dict[str, Any]:
         "fullMarkdownBody": full_markdown_body,
         "imageUrl": image_url,
         "wordCount": word_count,
-        "estimatedReadingMinutes": reading_minutes
+        "estimatedReadingMinutes": reading_minutes,
+        "isPaywalled": is_paywalled
     }
 
 
@@ -433,7 +528,8 @@ def harvest_urls(urls: List[str]) -> List[Dict[str, Any]]:
                 "fullMarkdownBody": "",
                 "imageUrl": "",
                 "wordCount": 0,
-                "estimatedReadingMinutes": 1
+                "estimatedReadingMinutes": 1,
+                "isPaywalled": detect_paywall_in_html(u, "")
             })
     return results
 

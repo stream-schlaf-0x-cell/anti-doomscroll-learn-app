@@ -37,6 +37,7 @@ import { defaultUsageLedger, getEffectiveBudgetCeilingEur } from '../../core/enr
 import { EnrichmentLedgerSummary } from '../../core/enrichment/types';
 import { BackupService } from '../../core/data/backupService';
 import { ExternalBrowserPreference } from '../../core/utils/externalBrowser';
+import { RaindropService, RaindropCollection, RaindropUser } from '../../core/raindrop/raindropService';
 
 type SettingsSubTab = 'ai_sync' | 'appearance' | 'focus' | 'data';
 
@@ -78,7 +79,8 @@ export const SettingsScreen: React.FC = () => {
     triggerCloudSync,
     activateCloudSync,
     applyPairingCode,
-    getPairingBundle
+    getPairingBundle,
+    importRaindropBookmarks
   } = useApp();
 
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>('ai_sync');
@@ -91,6 +93,12 @@ export const SettingsScreen: React.FC = () => {
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [syncNoticeType, setSyncNoticeType] = useState<'success' | 'error'>('success');
   const [syncMode, setSyncMode] = useState<'primary' | 'secondary'>('primary');
+  const [raindropTokenInput, setRaindropTokenInput] = useState<string>('');
+  const [raindropUser, setRaindropUser] = useState<RaindropUser | null>(null);
+  const [raindropCollections, setRaindropCollections] = useState<RaindropCollection[]>([]);
+  const [selectedRaindropCollectionId, setSelectedRaindropCollectionId] = useState<number>(0);
+  const [isRaindropBusy, setIsRaindropBusy] = useState<boolean>(false);
+  const [raindropNotice, setRaindropNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const {
     upvoteCount,
@@ -294,6 +302,91 @@ export const SettingsScreen: React.FC = () => {
       setAiTestResult({ ok: true, message: saved.proxyUrl ? 'Proxy-Adresse gespeichert. Anfragen laufen ausschließlich über diesen Proxy.' : 'Direkter BYOK-Zugriff ausgewählt.' });
     } catch (error) {
       setAiTestResult({ ok: false, message: error instanceof Error ? error.message : 'Proxy-Adresse konnte nicht gespeichert werden.' });
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const stored = await RaindropService.getStoredToken();
+      if (!active || !stored) return;
+      setRaindropTokenInput(stored);
+      const check = await RaindropService.verifyToken(stored);
+      if (!active || !check.success) return;
+      setRaindropUser(check.user || null);
+      const cols = await RaindropService.getCollections(stored);
+      if (active) setRaindropCollections(cols);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleConnectRaindrop = async () => {
+    const clean = raindropTokenInput.trim();
+    if (!clean) {
+      setRaindropNotice({ ok: false, text: 'Bitte gib einen Raindrop.io Token ein (oder „demo“ zum Testen).' });
+      return;
+    }
+    setIsRaindropBusy(true);
+    setRaindropNotice(null);
+    try {
+      const res = await RaindropService.verifyToken(clean);
+      if (!res.success) {
+        setRaindropNotice({ ok: false, text: res.error || 'Token konnte nicht geprüft werden.' });
+        return;
+      }
+      await RaindropService.setStoredToken(clean);
+      setRaindropUser(res.user || null);
+      const cols = await RaindropService.getCollections(clean);
+      setRaindropCollections(cols);
+      setSelectedRaindropCollectionId(0);
+      setRaindropNotice({
+        ok: true,
+        text: `Verbunden als ${res.user?.name || 'Raindrop Nutzer'} · ${cols.length} Sammlungen geladen.`
+      });
+    } finally {
+      setIsRaindropBusy(false);
+    }
+  };
+
+  const handleDisconnectRaindrop = async () => {
+    setIsRaindropBusy(true);
+    try {
+      await RaindropService.clearStoredToken();
+      setRaindropTokenInput('');
+      setRaindropUser(null);
+      setRaindropCollections([]);
+      setSelectedRaindropCollectionId(0);
+      setRaindropNotice({ ok: true, text: 'Raindrop.io Verbindung lokal getrennt.' });
+    } finally {
+      setIsRaindropBusy(false);
+    }
+  };
+
+  const handleImportRaindrop = async () => {
+    setIsRaindropBusy(true);
+    setRaindropNotice(null);
+    try {
+      const res = await importRaindropBookmarks({
+        token: raindropTokenInput.trim() || undefined,
+        collectionId: selectedRaindropCollectionId,
+        saveToLibrary: true
+      });
+      if (!res.success) {
+        setRaindropNotice({ ok: false, text: res.error || 'Import fehlgeschlagen.' });
+        return;
+      }
+      if (res.user) setRaindropUser(res.user);
+      if (res.collections.length > 0) setRaindropCollections(res.collections);
+      const itemCount = res.importedItems.length;
+      const domCount = res.boostedDomains.length;
+      setRaindropNotice({
+        ok: true,
+        text: `${itemCount} Lesezeichen aus Raindrop importiert · ${domCount} Lieblings-Domains im Ranking gestärkt.`
+      });
+    } finally {
+      setIsRaindropBusy(false);
     }
   };
 
@@ -2115,6 +2208,129 @@ export const SettingsScreen: React.FC = () => {
           </View>
         </View>
 
+        {/* Section: Raindrop.io Lesezeichen & Profil-Import */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+            Raindrop.io Lesezeichen & Profil-Import
+          </Text>
+          <Text style={[styles.sectionSubtitle, { color: colors.textMuted }]}>
+            Importiere gespeicherte Webseiten & YouTube-Essays aus deinen Raindrop-Sammlungen direkt in Feed und Bibliothek und stärke deine bevorzugten Domains im Ranking.
+          </Text>
+          <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle, padding: spacing.md }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                <Ionicons name="bookmark-outline" size={18} color={colors.accent} style={{ marginRight: 8 }} />
+                <Text style={{ fontSize: typography.sizes.bodySmall, fontWeight: '700', color: colors.textPrimary }}>
+                  {raindropUser ? `Verbunden: ${raindropUser.name}` : 'Raindrop.io Test-Token'}
+                </Text>
+              </View>
+              {raindropUser && (
+                <TouchableOpacity
+                  onPress={handleDisconnectRaindrop}
+                  disabled={isRaindropBusy}
+                  style={[styles.smallActionBtn, { borderColor: colors.borderSubtle, backgroundColor: colors.surfaceSecondary }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Raindrop Verbindung trennen"
+                >
+                  <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textMuted }}>Trennen</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <View style={[styles.keyInputRow, { borderColor: colors.borderSubtle, backgroundColor: colors.surfaceSecondary, marginBottom: 10 }]}>
+              <TextInput
+                value={raindropTokenInput}
+                onChangeText={setRaindropTokenInput}
+                placeholder="Raindrop.io Test-Token (oder 'demo')"
+                placeholderTextColor={colors.textMuted}
+                secureTextEntry={raindropTokenInput.trim() !== 'demo' && raindropTokenInput.trim() !== 'test'}
+                autoCapitalize="none"
+                autoCorrect={false}
+                style={[styles.keyInput, { color: colors.textPrimary }]}
+              />
+              <TouchableOpacity
+                onPress={handleConnectRaindrop}
+                disabled={isRaindropBusy}
+                style={[styles.smallActionBtn, { borderColor: colors.accent, backgroundColor: colors.accentSubtle, marginLeft: 6 }]}
+                accessibilityRole="button"
+                accessibilityLabel="Raindrop Token prüfen und verbinden"
+              >
+                <Text style={{ fontSize: 11, fontWeight: '700', color: colors.accent }}>Prüfen</Text>
+              </TouchableOpacity>
+            </View>
+
+            {raindropCollections.length > 0 && (
+              <View style={{ marginBottom: 12 }}>
+                <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textMuted, marginBottom: 6 }}>
+                  Sammlung wählen:
+                </Text>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8 }}>
+                  {[{ _id: 0, title: 'Alle Lesezeichen', count: raindropCollections.reduce((s, c) => s + (c._id === 0 ? 0 : c.count), 0) }, ...raindropCollections.filter(c => c._id !== 0)].map(col => {
+                    const selected = selectedRaindropCollectionId === col._id;
+                    return (
+                      <TouchableOpacity
+                        key={`rd-col-${col._id}`}
+                        onPress={() => setSelectedRaindropCollectionId(col._id)}
+                        style={[
+                          styles.presetPill,
+                          {
+                            backgroundColor: selected ? colors.accentSubtle : colors.surfaceSecondary,
+                            borderColor: selected ? colors.accent : colors.borderSubtle
+                          }
+                        ]}
+                      >
+                        <Text style={[styles.presetPillText, { color: selected ? colors.accent : colors.textPrimary }]}>
+                          {col.title}{col.count > 0 ? ` (${col.count})` : ''}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              </View>
+            )}
+
+            <TouchableOpacity
+              onPress={handleImportRaindrop}
+              disabled={isRaindropBusy}
+              style={[styles.primaryActionBtn, { backgroundColor: colors.accent, opacity: isRaindropBusy ? 0.7 : 1 }]}
+              accessibilityRole="button"
+              accessibilityLabel="Gespeicherte Seiten aus Raindrop importieren"
+            >
+              {isRaindropBusy ? (
+                <ActivityIndicator size="small" color="#FFFFFF" style={{ marginRight: 8 }} />
+              ) : (
+                <Ionicons name="cloud-download-outline" size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
+              )}
+              <Text style={styles.primaryActionBtnText}>
+                Gespeicherte Seiten importieren & Geschmack schärfen
+              </Text>
+            </TouchableOpacity>
+
+            {raindropNotice && (
+              <View
+                style={[
+                  styles.testResultPill,
+                  {
+                    marginTop: 10,
+                    borderColor: raindropNotice.ok ? '#10B981' : '#EF4444',
+                    backgroundColor: raindropNotice.ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)'
+                  }
+                ]}
+              >
+                <Ionicons
+                  name={raindropNotice.ok ? 'checkmark-circle-outline' : 'alert-circle-outline'}
+                  size={15}
+                  color={raindropNotice.ok ? '#10B981' : '#EF4444'}
+                  style={{ marginRight: 6 }}
+                />
+                <Text style={{ fontSize: 12, fontWeight: '600', color: raindropNotice.ok ? '#10B981' : '#EF4444', flex: 1 }}>
+                  {raindropNotice.text}
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+
         {/* Section: Ecosystem Roadmap */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
@@ -2122,19 +2338,6 @@ export const SettingsScreen: React.FC = () => {
           </Text>
           <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle }]}>
             <View style={styles.roadmapItem}>
-              <Ionicons name="bookmark-outline" size={20} color={colors.accent} style={{ marginRight: 10 }} />
-              <View style={{ flex: 1 }}>
-                <Text style={[styles.roadmapTitle, { color: colors.textPrimary }]}>Raindrop.io Lesezeichen</Text>
-                <Text style={[styles.roadmapDesc, { color: colors.textMuted }]}>
-                  Intelligente Synchronisation mit deinen kuratierten Sammlungen (Phase 5).
-                </Text>
-              </View>
-              <View style={[styles.badgePlanned, { backgroundColor: colors.surfaceSecondary }]}>
-                <Text style={[styles.badgePlannedText, { color: colors.textMuted }]}>Geplant</Text>
-              </View>
-            </View>
-
-            <View style={[styles.roadmapItem, { borderTopWidth: 0.5, borderTopColor: colors.borderSubtle }]}>
               <Ionicons name="flash-outline" size={20} color={colors.accent} style={{ marginRight: 10 }} />
               <View style={{ flex: 1 }}>
                 <Text style={[styles.roadmapTitle, { color: colors.textPrimary }]}>Apple Kurzbefehle & Widgets</Text>

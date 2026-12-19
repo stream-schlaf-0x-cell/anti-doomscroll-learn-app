@@ -73,6 +73,25 @@ export function unwrapCdata(input: string): string {
 
 export const ZERO_WIDTH_REGEX = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
 
+const YOUTUBE_SHORT_URL_REGEX = /(?:youtube\.com\/shorts\/|youtu\.be\/shorts\/)/i;
+const YOUTUBE_SHORT_TAG_REGEX = /(?:^|\s)#shorts\b/i;
+
+/**
+ * Detects YouTube Shorts (vertical <60s clips) via URL path or #shorts hashtag
+ * so c/youtube and the main feed exclusively deliver full-length 16:9 video-essays.
+ */
+export function isYouTubeShortEntry(url: string, title = '', summary = ''): boolean {
+  const cleanUrl = (url || '').trim();
+  if (YOUTUBE_SHORT_URL_REGEX.test(cleanUrl)) {
+    return true;
+  }
+  const isYtUrl = /youtube\.com|youtu\.be/i.test(cleanUrl);
+  if (isYtUrl && YOUTUBE_SHORT_TAG_REGEX.test(`${title || ''} ${summary || ''}`)) {
+    return true;
+  }
+  return false;
+}
+
 function stripEmbeddedStyleAndScriptBlocks(raw: string): string {
   return raw
     .replace(/<!--[\s\S]*?-->/g, ' ')
@@ -675,7 +694,7 @@ export function parseFeedXml(xmlContent: string, sourceId: string): RawFeedEntry
 
       const dateInfo = parseDateWithReliability(published, link);
 
-      if (title && link) {
+      if (title && link && !isYouTubeShortEntry(link, title, summary)) {
         entries.push({
           id: cleanId || link,
           title,
@@ -734,7 +753,7 @@ export function parseFeedXml(xmlContent: string, sourceId: string): RawFeedEntry
       const imageUrl = extractImageUrl(block, link);
       const imageAltText = extractImageAltText(block, title);
 
-      if (title && link) {
+      if (title && link && !isYouTubeShortEntry(link, title, summary)) {
         entries.push({
           id: cleanGuid || link,
           title,

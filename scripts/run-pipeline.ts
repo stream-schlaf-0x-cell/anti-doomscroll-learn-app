@@ -14,8 +14,10 @@ import {
 import { SourceHealthInfo, getSourceKind } from '../src/core/ingestion/sourceHealth';
 import {
   BatchEditionEnricher,
+  clusterRelatedStories,
   isAccessibleHealthLongevityItem,
   isDoomscrollOrOffTopicNoise,
+  isPaywalledOrUnreadableStub,
   isSupportedFeedLanguage,
   satisfiesDefaultCuratedStandard,
   sanitizeCuratedFeedItem,
@@ -166,11 +168,12 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
   };
 
   for (const sp of PRIORITY_SPACES) {
-    const quota = sp === 'c/gesellschaft_politik' ? 6 : 8;
+    const quota = sp === 'c/gesellschaft_politik' ? 6 : sp === 'c/youtube' ? 12 : 8;
+    const maxPerPub = sp === 'c/youtube' ? 2 : 2;
     const rankedForSpace = editorialCandidates
       .filter(i => i.space === sp)
       .sort((a, b) => compareStartupCandidates(a, b, nowMs));
-    const matching = selectWithPublisherCap(rankedForSpace, quota, 2);
+    const matching = selectWithPublisherCap(rankedForSpace, quota, maxPerPub);
     for (const m of matching) {
       if (!floorIds.has(m.id)) {
         floorIds.add(m.id);
@@ -547,7 +550,13 @@ async function runIngestionPipeline() {
         if (url && /^https?:\/\//i.test(url)) {
           try {
             const harvested = await harvestWebPageContent(url);
-            if (harvested?.fullMarkdownBody) {
+            if (harvested?.isPaywalled) {
+              updated = {
+                ...updated,
+                feedText: `${updated.feedText || ''} Abonnieren Sie, um weiterzulesen`.trim(),
+                evidenceTier: 'metadata_only'
+              };
+            } else if (harvested?.fullMarkdownBody) {
               const richBody = stripPublisherBoilerplate(harvested.fullMarkdownBody.trim(), updated.title);
               const richLead = stripPublisherBoilerplate((harvested.essenceText || richBody.slice(0, 420)).trim(), updated.title);
               if (richBody.length > (updated.articleBody || '').trim().length) {
@@ -633,22 +642,24 @@ async function runIngestionPipeline() {
   }
 
   const nowMs = Date.now();
-  const combinedCurated = [...enriched, ...tailItems]
-    .map(sanitizeCuratedFeedItem)
-    .map(item => ({
-      ...item,
-      space:
-        item.space && String(item.space).startsWith('c/')
-          ? item.space
-          : TOPIC_SPACE_MAP[item.primaryTopic]?.space || 'c/serendipity'
-    }))
-    .filter(item => !isDoomscrollOrOffTopicNoise(item))
-    .filter(
-      item =>
-        !String(item.publishedAt).startsWith('2026-10-18') &&
-        item.id !== 'live-schwitzgebel-splintered-mind-1238336654'
-    )
-    .filter(satisfiesDefaultCuratedStandard);
+  const combinedCurated = clusterRelatedStories(
+    [...enriched, ...tailItems]
+      .map(sanitizeCuratedFeedItem)
+      .map(item => ({
+        ...item,
+        space:
+          item.space && String(item.space).startsWith('c/')
+            ? item.space
+            : TOPIC_SPACE_MAP[item.primaryTopic]?.space || 'c/serendipity'
+      }))
+      .filter(item => !isDoomscrollOrOffTopicNoise(item) && !isPaywalledOrUnreadableStub(item))
+      .filter(
+        item =>
+          !String(item.publishedAt).startsWith('2026-10-18') &&
+          item.id !== 'live-schwitzgebel-splintered-mind-1238336654'
+      )
+      .filter(satisfiesDefaultCuratedStandard)
+  );
 
   // 6. Build Tier-2 Rolling 14-Day Deep Endless Reservoir (`public/feed-reservoir.json`, up to 650 items)
   let previousReservoirItems: FeedItem[] = [];
@@ -675,7 +686,7 @@ async function runIngestionPipeline() {
 
   for (const candidate of [...combinedCurated, ...previousReservoirItems]) {
     const clean = sanitizeCuratedFeedItem(candidate);
-    if (isDoomscrollOrOffTopicNoise(clean)) continue;
+    if (isDoomscrollOrOffTopicNoise(clean) || isPaywalledOrUnreadableStub(clean)) continue;
     if (
       (clean.space === 'c/health_longevity' || clean.primaryTopic === 'health_biohacking') &&
       !isAccessibleHealthLongevityItem(clean)
@@ -702,7 +713,8 @@ async function runIngestionPipeline() {
     });
   }
 
-  const cappedReservoirItems = selectCappedReservoirItems(mergedReservoirPool, DEEP_RESERVOIR_CAP);
+  const clusteredReservoirPool = clusterRelatedStories(mergedReservoirPool);
+  const cappedReservoirItems = selectCappedReservoirItems(clusteredReservoirPool, DEEP_RESERVOIR_CAP);
   const compactReservoirItems = cappedReservoirItems.map(item =>
     compactItemForSnapshot(item, { maxBodyChars: RESERVOIR_MAX_BODY_CHARS })
   );
@@ -731,7 +743,7 @@ async function runIngestionPipeline() {
 
   // 7. Build Tier-1 Fast Startup Snapshot (`public/feed-snapshot.json` & `pipeline-output.json`, ~120 items)
   // Guarantee strong representation across Founder core spaces + >= 22 gallery artworks + 70% < 48h freshness
-  const cappedFinalItems = selectBalancedStartupItems(mergedReservoirPool, nowMs, STARTUP_SNAPSHOT_CAP);
+  const cappedFinalItems = selectBalancedStartupItems(clusteredReservoirPool, nowMs, STARTUP_SNAPSHOT_CAP);
 
   fs.mkdirSync(path.dirname(PIPELINE_OUTPUT_PATH), { recursive: true });
   fs.writeFileSync(PIPELINE_OUTPUT_PATH, JSON.stringify(cappedFinalItems, null, 2), 'utf-8');
@@ -780,8 +792,16 @@ function compactExistingPublicSnapshots(): void {
     const parsedRes = parseReservoirPayload(parsedRaw, { skipByteBudget: true });
     if (parsedRes && parsedRes.items.length > 0) {
       const refMs = parsedRes.generatedAt ? Date.parse(parsedRes.generatedAt) : Date.now();
-      const freshPool = parsedRes.items.filter(
-        it => !isDoomscrollOrOffTopicNoise(it) && (it.space === 'c/kunst_galerie' || isWithin14DayRelevanceWindow(it, refMs))
+      const freshPool = clusterRelatedStories(
+        parsedRes.items
+          .map(sanitizeCuratedFeedItem)
+          .filter(
+            it =>
+              !isDoomscrollOrOffTopicNoise(it) &&
+              !isPaywalledOrUnreadableStub(it) &&
+              satisfiesDefaultCuratedStandard(it) &&
+              (it.space === 'c/kunst_galerie' || isWithin14DayRelevanceWindow(it, refMs))
+          )
       );
       const selectedRes = selectCappedReservoirItems(freshPool, DEEP_RESERVOIR_CAP);
       const compactResItems = selectedRes.map(item =>
@@ -824,7 +844,16 @@ function compactExistingPublicSnapshots(): void {
     const parsedSnap = parseSnapshotPayload(parsedRaw, { skipByteBudget: true });
     if (parsedSnap && parsedSnap.items.length > 0) {
       const refMs = parsedSnap.generatedAt ? Date.parse(parsedSnap.generatedAt) : Date.now();
-      const cleanSnapPool = parsedSnap.items.filter(it => !isDoomscrollOrOffTopicNoise(it));
+      const cleanSnapPool = clusterRelatedStories(
+        parsedSnap.items
+          .map(sanitizeCuratedFeedItem)
+          .filter(
+            it =>
+              !isDoomscrollOrOffTopicNoise(it) &&
+              !isPaywalledOrUnreadableStub(it) &&
+              satisfiesDefaultCuratedStandard(it)
+          )
+      );
       const selectedSnap = selectBalancedStartupItems(cleanSnapPool, refMs, STARTUP_SNAPSHOT_CAP);
       const compactHealth = compactSourceHealthForSnapshot(parsedSnap.sourceHealth);
       const compactSnapItems = selectedSnap.map(item =>

@@ -7,9 +7,12 @@
  * 4. Zero-credential Demo Mode for instant exploration
  */
 
-import { FeedItem, TopicTag } from '../domain/types';
+import { FeedItem, TOPIC_SPACE_MAP, TopicTag } from '../domain/types';
 import { optimizeImageUrl } from '../utils/imageQuality';
 import { appStorage, AtemStorage } from '../data/storage';
+import { classifyTopicDeterministically } from '../enrichment/batchEnricher';
+import { isYouTubeShortEntry } from '../ingestion/rssParser';
+import { extractInlineYoutubeVideoId } from '../utils/inlineVideoBus';
 
 export interface RaindropUser {
   _id: number;
@@ -106,11 +109,47 @@ const TAG_TOPIC_MAPPING: Record<string, TopicTag> = {
   sleep: 'health_biohacking',
   neuroscience: 'health_biohacking',
 
-  // Books
+  // Books & Literature
   books: 'book_mastery',
+  book: 'book_mastery',
   buecher: 'book_mastery',
   reading: 'book_mastery',
-  sachbuch: 'book_mastery'
+  sachbuch: 'book_mastery',
+  literatur: 'book_mastery',
+  literature: 'book_mastery',
+  essay: 'book_mastery',
+  essays: 'book_mastery',
+
+  // Art & Visual Culture
+  art: 'art_aesthetics',
+  kunst: 'art_aesthetics',
+  design: 'art_aesthetics',
+  architecture: 'art_aesthetics',
+  architektur: 'art_aesthetics',
+  photography: 'art_aesthetics',
+  fotografie: 'art_aesthetics',
+
+  // Video Essays
+  youtube: 'youtube_gems',
+  video: 'youtube_gems',
+  documentary: 'youtube_gems',
+  doku: 'youtube_gems',
+
+  // Opportunities & Leverage
+  career: 'opportunities_growth',
+  grants: 'opportunities_growth',
+  opensource: 'opportunities_growth',
+  'open-source': 'opportunities_growth',
+
+  // Additional DE/EN equivalents
+  deutsch: 'german_didactics',
+  ethikunterricht: 'german_didactics',
+  paedagogik: 'german_didactics',
+  dharma: 'contemplation_mind',
+  zen: 'contemplation_mind',
+  longevity: 'health_biohacking',
+  schlaf: 'health_biohacking',
+  ernährung: 'health_biohacking'
 };
 
 export const DEMO_RAINDROP_BOOKMARKS: RaindropItem[] = [
@@ -402,8 +441,12 @@ export class RaindropService {
    * so users can read their saved bookmarks in the editorial magazine reader.
    */
   public static convertRaindropToFeedItem(b: RaindropItem, index: number = 0): FeedItem {
-    // Determine best matching primary topic from tags
-    let primaryTopic: TopicTag = 'science_society';
+    const isYtBookmark =
+      !isYouTubeShortEntry(b.link, b.title, b.excerpt) &&
+      extractInlineYoutubeVideoId(b.link);
+
+    // Determine best matching primary topic from tags, falling back to deterministic classifier
+    let primaryTopic: TopicTag | undefined;
     for (const t of b.tags) {
       const mapped = TAG_TOPIC_MAPPING[t.toLowerCase().trim()];
       if (mapped) {
@@ -411,13 +454,29 @@ export class RaindropService {
         break;
       }
     }
+    if (isYtBookmark) {
+      primaryTopic = 'youtube_gems';
+    } else if (!primaryTopic) {
+      primaryTopic = classifyTopicDeterministically(
+        b.title || '',
+        `${b.excerpt || ''} ${b.domain || ''}`,
+        'philosophy_ethics'
+      );
+    }
+
+    const spaceHandle = isYtBookmark
+      ? 'c/youtube'
+      : TOPIC_SPACE_MAP[primaryTopic]?.space || 'c/serendipity';
 
     const readingMinutes = Math.max(2, Math.min(10, Math.ceil((b.excerpt.length + 300) / 150)));
+    const resolvedCover =
+      optimizeImageUrl(b.cover) ||
+      (isYtBookmark ? `https://i.ytimg.com/vi/${isYtBookmark}/hqdefault.jpg` : undefined);
 
     return {
       id: `raindrop-${b._id || index}`,
       type: 'deep_dive',
-      format: 'concise_insight',
+      format: isYtBookmark ? 'youtube_gem' : 'concise_insight',
       title: b.title || 'Lesezeichen ohne Titel',
       subtitle: `Gespeichert in Raindrop.io • ${b.tags.map(t => `#${t}`).join(' ') || b.domain}`,
       feedText: b.excerpt || 'Lesezeichen aus deiner persönlichen Raindrop.io Sammlung.',
@@ -450,14 +509,25 @@ export class RaindropService {
       contentOrigin: 'live_ingested',
       contentHash: `raindrop-${b._id}`,
       canonicalUrl: b.link,
-      imageUrl: optimizeImageUrl(b.cover),
-      space: `c/${primaryTopic}`,
+      imageUrl: resolvedCover,
+      ...(resolvedCover ? { hasAuthenticImage: true } : {}),
+      ...(isYtBookmark
+        ? {
+            youtubeMeta: {
+              videoId: isYtBookmark,
+              channelTitle: b.domain || 'YouTube',
+              duration: 'Video-Essay',
+              keyTakeaways: b.excerpt ? [b.excerpt.slice(0, 140)] : []
+            }
+          }
+        : {}),
+      space: spaceHandle,
       flair: '💧 Raindrop Bookmark',
       keyInsight: b.excerpt?.slice(0, 120) || 'Lesezeichen aus Raindrop.io',
       upvotesCount: 88,
       awardsCount: { gold: 0, brain: 0, spark: 0 },
       sourceTrustLevel: 'community_curated',
-      isTeachingRelated: false,
+      isTeachingRelated: primaryTopic === 'german_didactics',
       isChallengingPerspective: false,
       comments: []
     };

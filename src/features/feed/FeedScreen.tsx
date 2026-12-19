@@ -1264,8 +1264,15 @@ export const FeedScreen: React.FC = () => {
     }
   }, [activeFeedOption, setActiveFeedOption, setSelectedFilter, scrollToFeedTop, syncSeenStateFromService]);
 
-  const handleInvestigateTopic = useCallback((topic: TopicTag) => {
-    setSelectedFilter(`c/${topic}`);
+  const handleInvestigateTopic = useCallback((topicOrSpace: TopicTag | string) => {
+    const raw = String(topicOrSpace || '').trim();
+    if (!raw) return;
+    if (raw.toLowerCase().startsWith('c/')) {
+      setSelectedFilter(canonicalSpaceHandle(raw));
+      return;
+    }
+    const mappedSpace = TOPIC_SPACE_MAP[raw as TopicTag]?.space;
+    setSelectedFilter(canonicalSpaceHandle(mappedSpace || `c/${raw}`));
   }, [setSelectedFilter]);
 
   // Keep latest interactions in a ref so upvoting/saving NEVER triggers full feed re-filtering or re-ranking
