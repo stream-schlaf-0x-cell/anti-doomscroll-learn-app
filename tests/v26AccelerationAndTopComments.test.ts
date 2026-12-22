@@ -223,7 +223,7 @@ describe('v26 Acceleration Sources, HN Breakthrough Filter & Real Top Comments',
         );
       }
 
-      if (url.includes('reddit.com/r/singularity/top.json') || url.includes('reddit.com/r/MachineLearning/top.json')) {
+      if (url.includes('reddit.com/r/accelerate/top.json') || url.includes('reddit.com/r/MachineLearning/top.json')) {
         return new Response(JSON.stringify({ data: { children: [] } }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' }
@@ -332,15 +332,15 @@ describe('v26 Acceleration Sources, HN Breakthrough Filter & Real Top Comments',
       assert.equal(directComments[0].score, 142);
 
       const profile = SubchannelFlourishService.buildQueryProfile('c/acceleration');
-      assert.deepEqual(profile.subreddits, ['singularity', 'LocalLLaMA', 'MachineLearning']);
+      assert.deepEqual(profile.subreddits, ['accelerate', 'LocalLLaMA', 'MachineLearning']);
 
       const today = new Date().toISOString().slice(0, 10);
       const redditItems = await SubchannelFlourishService.fetchRedditCommunityLane(profile, today);
       assert.ok(
-        fetchedUrls.some(u => u.includes('/r/singularity/top.json?t=day&limit=5')) &&
+        fetchedUrls.some(u => u.includes('/r/accelerate/top.json?t=day&limit=5')) &&
           fetchedUrls.some(u => u.includes('/r/LocalLLaMA/top.json?t=day&limit=5')) &&
           fetchedUrls.some(u => u.includes('/r/MachineLearning/top.json?t=day&limit=5')),
-        'AI Reddit lane must query 24h top threads across singularity, LocalLLaMA, MachineLearning'
+        'AI Reddit lane must query 24h top threads across accelerate, LocalLLaMA, MachineLearning'
       );
       assert.equal(redditItems.length, 1);
       assert.ok(redditItems[0].communityHighlights && redditItems[0].communityHighlights.length === 1);
@@ -366,7 +366,7 @@ describe('v26 Acceleration Sources, HN Breakthrough Filter & Real Top Comments',
   });
 
   it('5. BRIGHT_WEB_CHANNEL_FEEDS["c/acceleration"], TOPIC_SUBREDDITS.ai_apple & ACTIVE_CORE_SOURCES include all Frontier AI feeds without duplicates', () => {
-    assert.deepEqual(TOPIC_SUBREDDITS.ai_apple, ['singularity', 'LocalLLaMA', 'MachineLearning']);
+    assert.deepEqual(TOPIC_SUBREDDITS.ai_apple, ['accelerate', 'LocalLLaMA', 'MachineLearning']);
 
     const accelFeeds = BRIGHT_WEB_CHANNEL_FEEDS['c/acceleration'] || [];
     const expectedRssUrls = [

@@ -512,6 +512,19 @@ export function scoreFeedItem(
   const attentionAdjustment = RecursiveLearningEngine.getCachedAttentionAdjustment(item);
   behavioralAdjustment = Math.max(0, Math.min(1, behavioralAdjustment + attentionAdjustment));
 
+  // Community-Validated Signal Resonance Bonus (Hacker News, Lobsters, Lemmy, Reddit Top)
+  const communityPts = item.externalCommunityScore?.points ?? 0;
+  const communityCommentsCount = item.communityHighlights?.length ?? 0;
+  let communityResonanceBonus = 0;
+  if (communityPts >= 50 || communityCommentsCount > 0) {
+    const ptsComponent = communityPts >= 50 ? Math.log10(Math.max(10, communityPts)) * 0.025 : 0.02;
+    const highlightComponent = communityCommentsCount > 0 ? 0.02 : 0;
+    communityResonanceBonus = Math.min(0.11, Math.round((0.02 + ptsComponent + highlightComponent) * 1000) / 1000);
+  }
+
+  // Skip-aware Creator & Concept Attention Resonance (learned locally from skips & dwell)
+  const conceptCreatorAdj = RecursiveLearningEngine.getCachedConceptAndCreatorAdjustment(item);
+
   // Weighted Composite Score (Daily freshness + organic feedback & similarity carry strong leverage)
   let rawScore =
     topicMatch * 0.23 +
@@ -523,7 +536,9 @@ export function scoreFeedItem(
     behavioralAdjustment * 0.04 +
     similarityDelta * 0.45 +
     trustDelta * 0.35 +
-    attentionAdjustment;
+    attentionAdjustment +
+    communityResonanceBonus +
+    conceptCreatorAdj;
 
   // Direct explicit interaction overrides on the item itself
   if (isMutedByTrust) {
@@ -587,6 +602,19 @@ export function scoreFeedItem(
     const pct = Math.round(attentionAdjustment * 100);
     const sign = pct > 0 ? '+' : '';
     whyFactors.push(`Aufmerksamkeits-Resonanz: ${sign}${pct}%`);
+  }
+  if (Math.abs(conceptCreatorAdj) >= 0.03) {
+    const pct = Math.round(conceptCreatorAdj * 100);
+    const sign = pct > 0 ? '+' : '';
+    whyFactors.push(`Geschmacks- & Creator-Resonanz: ${sign}${pct}%`);
+  }
+  if (communityResonanceBonus > 0) {
+    const platform = item.externalCommunityScore?.platform || 'Community';
+    const label =
+      communityPts >= 50
+        ? `Community-Resonanz (${platform}: ${communityPts} Pkt.)`
+        : 'Community-Fundstück mit Top-Kommentaren';
+    whyFactors.push(label);
   }
   if (manipulativeDampener > 0) {
     whyFactors.push(`Sensationalismus-Dämpfung (-${Math.round(manipulativeDampener * 100)}%)`);
@@ -1362,12 +1390,24 @@ export function rankBloomScrollFeed(
         utility -= 300.0;
       }
       if (candSpace === 'c/gesellschaft_politik') {
+        if (pos < 3 && remaining.length > 6) {
+          utility -= 4.5; // Reserve Hero Slots #1-#3 for deep essays, videos & community gems
+        }
         if (recent6HasPolitics) {
           utility -= 45.0;
         }
         if (politicsCount30 >= 4) {
           utility -= 90.0;
         }
+      }
+      const hasCommunitySignal =
+        (cand.externalCommunityScore?.points ?? 0) >= 50 ||
+        (cand.communityHighlights?.length ?? 0) > 0;
+      if (hasCommunitySignal) {
+        const recentCommunityCount = recentWindow.filter(
+          x => (x.externalCommunityScore?.points ?? 0) >= 50 || (x.communityHighlights?.length ?? 0) > 0
+        ).length;
+        utility += recentCommunityCount >= 2 ? -0.9 : 0.75;
       }
       const isCandYt = candSpace === 'c/youtube' || cand.format === 'youtube_gem';
       if (isCandYt) {
@@ -1413,6 +1453,13 @@ export function rankBloomScrollFeed(
       }
       if (pubCountIn30 === 0) {
         utility += 0.35; // Balanced bonus for bringing a fresh voice without overriding strong relevance
+        if (
+          isBrightWebFlagshipItem(cand) ||
+          cand.sourceTrustLevel === 'deep_essay' ||
+          cand.format === 'youtube_gem'
+        ) {
+          utility += 0.45; // Anti-bubble fresh-creator discovery boost
+        }
       } else if (pubCountIn30 === 1) {
         utility += 0.10;
       } else if (pubCountIn30 >= 2) {
@@ -1424,8 +1471,11 @@ export function rankBloomScrollFeed(
         utility += 0.08;
       }
 
-      // Regional Saxony (Dresden / Leipzig) boost — capped at <= 3 per 30 cards so local notices stay balanced
+      // Regional Saxony (Dresden / Leipzig) boost — capped at <= 3 per 30 cards and kept out of Hero #1-#3 unless substantive essay/community pick
       if (matchesSaxonyRegion(cand)) {
+        if (pos < 3 && remaining.length > 6 && !hasCommunitySignal && cand.sourceTrustLevel !== 'deep_essay') {
+          utility -= 4.5;
+        }
         if (saxonyCount30 >= 3) {
           utility -= 35.0;
         } else {

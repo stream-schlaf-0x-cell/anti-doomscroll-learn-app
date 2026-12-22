@@ -895,7 +895,16 @@ export const UserProfileSchema = z.object({
   }),
   isOnboarded: z.boolean().default(true),
   lastActiveDate: z.string().optional(),
-  mutedSources: z.array(z.string()).optional()
+  mutedSources: z.array(z.string()).optional(),
+  subscribedYouTubeChannels: z
+    .array(
+      z.object({
+        channelId: z.string(),
+        title: z.string(),
+        addedAt: z.string().optional()
+      })
+    )
+    .optional()
 });
 export type UserProfile = z.infer<typeof UserProfileSchema>;
 export type EditionPreferences = UserProfile['editionPreferences'];

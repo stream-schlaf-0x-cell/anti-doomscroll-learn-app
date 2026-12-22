@@ -440,6 +440,14 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     };
   }, [item.id, youtubeVideoId]);
 
+  useEffect(() => {
+    if (!isYoutubeVideoCard || !isPlayingInlineVideo) return;
+    const timer = setTimeout(() => {
+      RecursiveLearningEngine.recordReadingDwell(item, 25);
+    }, 20_000);
+    return () => clearTimeout(timer);
+  }, [isYoutubeVideoCard, isPlayingInlineVideo, item]);
+
   const handlePlayYoutubeInline = () => {
     if (!youtubeVideoId) {
       handleCardPress();

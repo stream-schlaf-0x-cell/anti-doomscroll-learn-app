@@ -988,6 +988,7 @@ export const FeedScreen: React.FC = () => {
         existingIds,
         targetCount: 25,
         force: true,
+        customYouTubeChannels: profile.subscribedYouTubeChannels,
         onProgress: (_pct, label) => {
           if (!silent) setFlourishStageText(label);
         }
@@ -1043,7 +1044,7 @@ export const FeedScreen: React.FC = () => {
       setIsFlourishingChannel(false);
       setFlourishStageText('');
     }
-  }, [selectedFilter, isFlourishingChannel, subchannels, recomputeFeed, showTransientToast, scrollToFeedTop]);
+  }, [selectedFilter, isFlourishingChannel, subchannels, profile.subscribedYouTubeChannels, recomputeFeed, showTransientToast, scrollToFeedTop]);
 
   const onRefresh = useCallback(async () => {
     if (refreshingRef.current) return;

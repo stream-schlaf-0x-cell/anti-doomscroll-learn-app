@@ -29,6 +29,7 @@ import {
   fetchClevelandMuseumArtworks,
   fetchWikipediaBrightDiscoveries
 } from '../src/core/ingestion/brightWebAdapters';
+import { harvestCommunityBestOfLane } from '../src/core/ingestion/communityBestOfHarvester';
 import { enrichStubItemWithFulltext, harvestWebPageContent } from '../src/core/ingestion/webContentExtractor';
 import { isRejectedLowResOrLogoUrl } from '../src/core/utils/imageQuality';
 import { enforceCuratedStreamDiversity, isSaxonyRegionalItem, isWithin14DayRelevanceWindow } from '../src/core/domain/ranking';
@@ -110,13 +111,15 @@ function isOpenMuseumArtwork(item: FeedItem): boolean {
 
 function scoreStartupCandidate(item: FeedItem, nowMs: number, museumBonus = false): number {
   const flagshipBonus = isBrightWebFlagshipItem(item) ? 40 : 0;
+  const communityBonus =
+    (item.externalCommunityScore?.points ?? 0) >= 50 || (item.communityHighlights?.length ?? 0) > 0 ? 32 : 0;
   const imageBonus = hasAuthenticNonLogoImage(item) ? 12 : 0;
   const reliableDateBonus = item.publicationDateReliable !== false ? 6 : 0;
   const publishedMs = Date.parse(item.publishedAt);
   const ageDays = Number.isFinite(publishedMs) ? Math.max(0, (nowMs - publishedMs) / 86_400_000) : 14;
   const freshnessScore = Math.max(0, 1 - ageDays / 14) * 22;
   const openMuseumExtra = museumBonus && isOpenMuseumArtwork(item) ? 15 : 0;
-  return flagshipBonus + imageBonus + reliableDateBonus + freshnessScore + openMuseumExtra;
+  return flagshipBonus + communityBonus + imageBonus + reliableDateBonus + freshnessScore + openMuseumExtra;
 }
 
 function compareStartupCandidates(a: FeedItem, b: FeedItem, nowMs: number, museumBonus = false): number {
@@ -208,6 +211,25 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
           floorSelected.push(sx);
         }
       }
+    }
+  }
+
+  // Reserve up to 12 high-signal Community Best-of gems (HN >=150, Lobsters, Lemmy, Reddit OAuth)
+  const isCommunityGem = (it: FeedItem) =>
+    (it.externalCommunityScore?.points ?? 0) >= 50 || (it.communityHighlights?.length ?? 0) > 0;
+  const existingCommunityCount = floorSelected.filter(isCommunityGem).length;
+  if (existingCommunityCount < 12) {
+    const communityPool = editorialCandidates
+      .filter(i => !floorIds.has(i.id) && isCommunityGem(i))
+      .sort((a, b) => compareStartupCandidates(a, b, nowMs));
+    let communityAdded = existingCommunityCount;
+    for (const gem of communityPool) {
+      if (communityAdded >= 12) break;
+      if (!canAddForSpacePub(gem)) continue;
+      floorIds.add(gem.id);
+      recordSpacePub(gem);
+      floorSelected.push(gem);
+      communityAdded++;
     }
   }
 
@@ -447,14 +469,15 @@ async function runIngestionPipeline() {
     previousHealth = {};
   }
 
-  // 1. Fetch all RSS/Atom endpoints + Bright-Web Open APIs (ARTIC, Cleveland Museum, Wikipedia DE/EN) concurrently
-  const [fetchResults, brightWebResults] = await Promise.all([
+  // 1. Fetch all RSS/Atom endpoints + Bright-Web Open APIs + Community Best-of Lane concurrently
+  const [fetchResults, brightWebResults, communityBestOfItems] = await Promise.all([
     fetchAllFeeds(feedCapableSources, 28, 6500),
     Promise.allSettled([
       fetchArtInstituteArtworks({ limit: 8, today: editionDate }),
       fetchClevelandMuseumArtworks({ limit: 6, today: editionDate }),
       fetchWikipediaBrightDiscoveries({ today: editionDate })
-    ])
+    ]),
+    harvestCommunityBestOfLane({ editionDate }).catch(() => [] as FeedItem[])
   ]);
 
   const { normalizedCandidates, sourceHealth: sourceHealthMap, totalRawEntries, successFeedCount } =
@@ -468,7 +491,11 @@ async function runIngestionPipeline() {
       console.warn('Bright-Web Open API fetch failed (non-fatal):', res.reason);
     }
   }
-  const mergedNormalizedCandidates: FeedItem[] = [...normalizedCandidates, ...brightWebOpenItems];
+  const mergedNormalizedCandidates: FeedItem[] = [
+    ...communityBestOfItems,
+    ...normalizedCandidates,
+    ...brightWebOpenItems
+  ];
 
   // Record reference-only catalog entries cleanly without hitting network
   for (const src of VERIFIED_FEED_SOURCES) {
@@ -495,6 +522,7 @@ async function runIngestionPipeline() {
     );
   }
   console.log(`  [OK] Bright-Web Open APIs (ARTIC + Cleveland Museum + Wikipedia) -> ${brightWebOpenItems.length} items`);
+  console.log(`  [OK] Community Best-of Lane (HN >=150 + Lobsters + Lemmy + Kagi Smallweb) -> ${communityBestOfItems.length} items`);
 
   // 2. Deduplicate across canonical URL, content hash & normalized title
   const deduped = deduplicateFeedItems(mergedNormalizedCandidates);

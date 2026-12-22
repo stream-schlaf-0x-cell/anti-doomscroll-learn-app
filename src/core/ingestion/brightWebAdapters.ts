@@ -90,7 +90,20 @@ const BRIGHT_WEB_FLAGSHIP_TOKENS: readonly string[] = [
   'ciechanow.ski',
   'danluu.com',
   'worksinprogress.co',
-  'asimov.press'
+  'asimov.press',
+  'asianometry',
+  'adam neely',
+  'nahre sol',
+  'every frame a painting',
+  'coldfusion',
+  'astrum',
+  'the b1m',
+  'dw documentary',
+  '12tone',
+  'kaptainkristian',
+  'caspianreport',
+  'news.ycombinator.com',
+  'lemmy.world'
 ];
 
 const HTML_ENTITY_MAP: Record<string, string> = {

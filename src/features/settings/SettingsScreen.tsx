@@ -38,6 +38,10 @@ import { EnrichmentLedgerSummary } from '../../core/enrichment/types';
 import { BackupService } from '../../core/data/backupService';
 import { ExternalBrowserPreference } from '../../core/utils/externalBrowser';
 import { RaindropService, RaindropCollection, RaindropUser } from '../../core/raindrop/raindropService';
+import {
+  TasteCalibrationDecision,
+  TasteCalibrationModal
+} from '../../ui/components/TasteCalibrationModal';
 
 type SettingsSubTab = 'ai_sync' | 'appearance' | 'focus' | 'data';
 
@@ -52,6 +56,8 @@ export const SettingsScreen: React.FC = () => {
   const {
     profile,
     interactions,
+    dailyEdition,
+    discoveryItems,
     savedArticles,
     spaces,
     removeFeedbackBoost,
@@ -80,7 +86,10 @@ export const SettingsScreen: React.FC = () => {
     activateCloudSync,
     applyPairingCode,
     getPairingBundle,
-    importRaindropBookmarks
+    importRaindropBookmarks,
+    importYouTubeTakeout,
+    clearYouTubeTakeoutChannels,
+    applyTasteCalibration
   } = useApp();
 
   const [activeSubTab, setActiveSubTab] = useState<SettingsSubTab>('ai_sync');
@@ -99,6 +108,12 @@ export const SettingsScreen: React.FC = () => {
   const [selectedRaindropCollectionId, setSelectedRaindropCollectionId] = useState<number>(0);
   const [isRaindropBusy, setIsRaindropBusy] = useState<boolean>(false);
   const [raindropNotice, setRaindropNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showTasteCalibration, setShowTasteCalibration] = useState<boolean>(false);
+  const [calibrationBanner, setCalibrationBanner] = useState<string | null>(null);
+  const [youtubeTakeoutText, setYoutubeTakeoutText] = useState<string>('');
+  const [showYoutubePasteBox, setShowYoutubePasteBox] = useState<boolean>(false);
+  const [isYoutubeBusy, setIsYoutubeBusy] = useState<boolean>(false);
+  const [youtubeNotice, setYoutubeNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const {
     upvoteCount,
@@ -579,6 +594,65 @@ export const SettingsScreen: React.FC = () => {
       setCraftNotice('✓ Download gestartet (atem-archiv.md)');
       setTimeout(() => setCraftNotice(null), 3000);
     }
+  };
+
+  const calibrationCandidates = useMemo(
+    () => [...(dailyEdition || []), ...(discoveryItems || [])],
+    [dailyEdition, discoveryItems]
+  );
+
+  const handleImportYoutubeTakeoutText = async (rawOverride?: string, fileName?: string) => {
+    const content = (rawOverride ?? youtubeTakeoutText).trim();
+    if (!content) {
+      setYoutubeNotice({
+        ok: false,
+        text: 'Bitte wähle eine Takeout-Datei aus oder füge den CSV-/JSON-Inhalt ein.'
+      });
+      return;
+    }
+    setIsYoutubeBusy(true);
+    try {
+      const res = await importYouTubeTakeout(content, fileName);
+      if (res.success && res.derivation) {
+        const chCount = res.derivation.subscribedChannels.length;
+        const vidCount = res.derivation.analyzedVideosCount;
+        const skippedShorts = res.derivation.skippedShortsCount;
+        const creatorPreview = res.derivation.boostedCreators.slice(0, 3).join(', ');
+        setYoutubeNotice({
+          ok: true,
+          text: `Importiert: ${chCount} YouTube-Kanäle, ${vidCount} Videos analysiert${
+            skippedShorts > 0 ? ` (${skippedShorts} Shorts ignoriert)` : ''
+          }${creatorPreview ? ` · Favoriten: ${creatorPreview}` : ''}.`
+        });
+        setYoutubeTakeoutText('');
+        setShowYoutubePasteBox(false);
+      } else {
+        setYoutubeNotice({ ok: false, text: res.error || 'Import fehlgeschlagen.' });
+      }
+    } finally {
+      setIsYoutubeBusy(false);
+    }
+  };
+
+  const handlePickYoutubeTakeoutFile = () => {
+    if (Platform.OS !== 'web' || typeof document === 'undefined') {
+      setShowYoutubePasteBox(true);
+      return;
+    }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.csv,.json,.txt';
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const txt = typeof reader.result === 'string' ? reader.result : '';
+        void handleImportYoutubeTakeoutText(txt, file.name);
+      };
+      reader.readAsText(file);
+    };
+    input.click();
   };
 
   // Backup V2 State & Handlers
@@ -1677,6 +1751,34 @@ export const SettingsScreen: React.FC = () => {
 
         {activeSubTab === 'focus' && (
           <>
+        {/* Section: 60-Sekunden-Geschmacks-Check */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+            60-Sekunden-Geschmacks-Check
+          </Text>
+          <Text style={[styles.sectionSubtitle, { color: colors.textMuted }]}>
+            Bewerte 10 echte Beiträge aus deinem Reservoir — sofort relevantere Mischung ohne Regler-Schieben.
+          </Text>
+          <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle, padding: spacing.md }]}>
+            {calibrationBanner && (
+              <View style={{ backgroundColor: colors.accentSubtle, padding: 10, borderRadius: radius.md, marginBottom: 10 }}>
+                <Text style={{ fontSize: 12, fontWeight: '700', color: colors.accent }}>
+                  {calibrationBanner}
+                </Text>
+              </View>
+            )}
+            <TouchableOpacity
+              onPress={() => setShowTasteCalibration(true)}
+              style={[styles.primaryActionBtn, { backgroundColor: colors.accent }]}
+              accessibilityRole="button"
+              accessibilityLabel="60-Sekunden-Geschmacks-Check starten"
+            >
+              <Ionicons name="sparkles-outline" size={16} color="#FFFFFF" style={{ marginRight: 8 }} />
+              <Text style={styles.primaryActionBtnText}>Check starten (10 Karten)</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
         {/* Section: Topic Weights */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
@@ -2331,6 +2433,128 @@ export const SettingsScreen: React.FC = () => {
           </View>
         </View>
 
+        {/* Section: YouTube-Geschmack importieren (Google Takeout CSV/JSON) */}
+        <View style={styles.section}>
+          <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
+            YouTube-Geschmack importieren (Takeout CSV/JSON)
+          </Text>
+          <Text style={[styles.sectionSubtitle, { color: colors.textMuted }]}>
+            Google Takeout → nur YouTube → „subscriptions.csv“, „Liked videos.csv“ oder „watch-history.json“ lokal laden. 100 % auf deinem Gerät, Shorts werden ignoriert.
+          </Text>
+          <View style={[styles.box, { backgroundColor: colors.surface, borderColor: colors.borderSubtle, padding: spacing.md }]}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+                <Ionicons name="logo-youtube" size={18} color={colors.accent} style={{ marginRight: 8 }} />
+                <Text style={{ fontSize: typography.sizes.bodySmall, fontWeight: '700', color: colors.textPrimary }}>
+                  {(profile.subscribedYouTubeChannels?.length || 0) > 0
+                    ? `${profile.subscribedYouTubeChannels?.length} abonnierte Kanäle aktiv`
+                    : 'Noch keine Takeout-Daten geladen'}
+                </Text>
+              </View>
+              {(profile.subscribedYouTubeChannels?.length || 0) > 0 && (
+                <TouchableOpacity
+                  onPress={() => {
+                    void clearYouTubeTakeoutChannels().then(() => {
+                      setYoutubeNotice({ ok: true, text: 'Importierte YouTube-Kanäle entfernt.' });
+                    });
+                  }}
+                  disabled={isYoutubeBusy}
+                  style={[styles.smallActionBtn, { borderColor: colors.borderSubtle, backgroundColor: colors.surfaceSecondary }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Importierte YouTube-Kanäle entfernen"
+                >
+                  <Text style={{ fontSize: 11, fontWeight: '600', color: colors.textMuted }}>Entfernen</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+
+            <View style={styles.exportButtonRow}>
+              <TouchableOpacity
+                onPress={handlePickYoutubeTakeoutFile}
+                disabled={isYoutubeBusy}
+                style={[styles.exportActionBtn, { backgroundColor: colors.accent, opacity: isYoutubeBusy ? 0.7 : 1 }]}
+                accessibilityRole="button"
+                accessibilityLabel="YouTube Takeout Datei lokal laden"
+              >
+                <Ionicons name="folder-open-outline" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
+                <Text style={styles.exportActionBtnText}>
+                  {Platform.OS === 'web' ? 'Datei wählen (.csv / .json)' : 'CSV / JSON einfügen'}
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                onPress={() => setShowYoutubePasteBox(prev => !prev)}
+                disabled={isYoutubeBusy}
+                style={[styles.exportActionBtn, { backgroundColor: colors.surfaceSecondary, borderWidth: 1, borderColor: colors.borderSubtle }]}
+                accessibilityRole="button"
+                accessibilityLabel="YouTube Daten als Text einfügen"
+              >
+                <Ionicons name="clipboard-outline" size={16} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                <Text style={[styles.exportActionBtnText, { color: colors.textPrimary }]}>
+                  {showYoutubePasteBox ? 'Feld schließen' : 'Text einfügen'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {showYoutubePasteBox && (
+              <View style={{ marginTop: 12 }}>
+                <TextInput
+                  multiline
+                  numberOfLines={4}
+                  value={youtubeTakeoutText}
+                  onChangeText={setYoutubeTakeoutText}
+                  placeholder="Inhalt von subscriptions.csv, Liked videos.csv oder watch-history.json hier einfügen…"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    styles.keyInput,
+                    {
+                      backgroundColor: colors.surfaceSecondary,
+                      borderColor: colors.borderSubtle,
+                      borderWidth: 1,
+                      borderRadius: radius.md,
+                      color: colors.textPrimary,
+                      height: 96,
+                      textAlignVertical: 'top',
+                      padding: 8,
+                      marginBottom: 8
+                    }
+                  ]}
+                />
+                <TouchableOpacity
+                  onPress={() => void handleImportYoutubeTakeoutText()}
+                  disabled={isYoutubeBusy}
+                  style={[styles.primaryActionBtn, { backgroundColor: colors.accent }]}
+                >
+                  <Text style={styles.primaryActionBtnText}>YouTube-Profil ableiten</Text>
+                </TouchableOpacity>
+              </View>
+            )}
+
+            {youtubeNotice && (
+              <View
+                style={[
+                  styles.testResultPill,
+                  {
+                    marginTop: 10,
+                    borderColor: youtubeNotice.ok ? '#10B981' : '#EF4444',
+                    backgroundColor: youtubeNotice.ok ? 'rgba(16, 185, 129, 0.12)' : 'rgba(239, 68, 68, 0.12)'
+                  }
+                ]}
+              >
+                <Ionicons
+                  name={youtubeNotice.ok ? 'checkmark-circle-outline' : 'alert-circle-outline'}
+                  size={15}
+                  color={youtubeNotice.ok ? '#10B981' : '#EF4444'}
+                  style={{ marginRight: 6 }}
+                />
+                <Text style={{ fontSize: 12, fontWeight: '600', color: youtubeNotice.ok ? '#10B981' : '#EF4444', flex: 1 }}>
+                  {youtubeNotice.text}
+                </Text>
+              </View>
+            )}
+          </View>
+        </View>
+
         {/* Section: Ecosystem Roadmap */}
         <View style={styles.section}>
           <Text style={[styles.sectionTitle, { color: colors.textPrimary }]}>
@@ -2617,6 +2841,21 @@ export const SettingsScreen: React.FC = () => {
       <NewsHubModal
         visible={showNewsHub}
         onClose={() => setShowNewsHub(false)}
+      />
+
+      {/* 60-Sekunden-Geschmacks-Check Modal */}
+      <TasteCalibrationModal
+        visible={showTasteCalibration}
+        candidates={calibrationCandidates}
+        colors={colors}
+        onClose={() => setShowTasteCalibration(false)}
+        onComplete={async (decisions: TasteCalibrationDecision[]) => {
+          const summary = await applyTasteCalibration(decisions);
+          setCalibrationBanner(
+            `✓ Geschmacks-Check angewendet (${summary.likedCount}× spannend, ${summary.dislikedCount}× weniger davon)`
+          );
+          setTimeout(() => setCalibrationBanner(null), 5000);
+        }}
       />
     </View>
   );

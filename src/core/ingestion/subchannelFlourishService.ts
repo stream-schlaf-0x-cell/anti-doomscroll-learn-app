@@ -283,7 +283,7 @@ export interface SubchannelFlourishResult {
 
 export const TOPIC_SUBREDDITS: Record<TopicTag, string[]> = {
   science_society: ['science', 'EverythingScience', 'AskHistorians'],
-  ai_apple: ['singularity', 'LocalLLaMA', 'MachineLearning'],
+  ai_apple: ['accelerate', 'LocalLLaMA', 'MachineLearning'],
   philosophy_ethics: ['philosophy', 'askphilosophy', 'CriticalTheory'],
   art_aesthetics: ['ArtHistory', 'ArchitecturePorn', 'museum'],
   sound_synthesis: ['synthesizers', 'modular', 'WeAreTheMusicMakers'],
@@ -362,7 +362,18 @@ const CURATED_YOUTUBE_CHANNELS: readonly CuratedYoutubeChannelSeed[] = [
   { channelId: 'UC1DTYW241WD64ah5BFWn4JA', name: 'Exurb1a', language: 'en' },
   { channelId: 'UC-RA5BzE_BnZhf5iVdNF1hA', name: 'Loopop', language: 'en' },
   { channelId: 'UCXUPKJO5MZQN11PqgIvyuvQ', name: 'Andrej Karpathy', language: 'en' },
-  { channelId: 'UCvBqzzvUBLCs8Y7Axb-jZew', name: 'Sixty Symbols', language: 'en' }
+  { channelId: 'UCvBqzzvUBLCs8Y7Axb-jZew', name: 'Sixty Symbols', language: 'en' },
+  { channelId: 'UC1LpsuAUaKoMzzJSEt5WImw', name: 'Asianometry', language: 'en' },
+  { channelId: 'UCnkp4xDOwqqJD7sSM3xdUiQ', name: 'Adam Neely', language: 'en' },
+  { channelId: 'UC8R8FRt1KcPiR-rtAflXmeg', name: 'Nahre Sol', language: 'en' },
+  { channelId: 'UC4QZ_LsYcvcq7qOsOhpAX4A', name: 'ColdFusion', language: 'en' },
+  { channelId: 'UC-9b7aDP6ZN0coj9-xFnrtw', name: 'Astrum', language: 'en' },
+  { channelId: 'UC6n8I1UDTKP1IWjQMg6_TwA', name: 'The B1M', language: 'en' },
+  { channelId: 'UCW39zufHfsuGgpLviKh297Q', name: 'DW Documentary', language: 'en' },
+  { channelId: 'UCTUtqcDkzw7bisadh6AOx5w', name: '12tone', language: 'en' },
+  { channelId: 'UCE1jXbVAGJQEORz9nZqb5bQ', name: 'Ahoy', language: 'en' },
+  { channelId: 'UCuPgdqQKpq4T4zeqmTelnFg', name: 'kaptainkristian', language: 'en' },
+  { channelId: 'UCwnKziETDbHJtx78nIkfYug', name: 'CaspianReport', language: 'en' }
 ];
 
 export interface BrightWebFeedSpec {
@@ -1415,6 +1426,7 @@ export class SubchannelFlourishService {
       force?: boolean;
       existingIds?: Set<string>;
       existingUrls?: Set<string>;
+      customYouTubeChannels?: { channelId: string; title: string }[];
     }
   ): Promise<FeedItem[]> {
     const nowMs = Date.now();
@@ -1443,9 +1455,26 @@ export class SubchannelFlourishService {
     ];
 
     const channelStart = (page * 3) % CURATED_YOUTUBE_CHANNELS.length;
-    const selectedChannels = [0, 1, 2].map(
+    const curatedPick: CuratedYoutubeChannelSeed[] = [0, 1, 2].map(
       offset => CURATED_YOUTUBE_CHANNELS[(channelStart + offset) % CURATED_YOUTUBE_CHANNELS.length]
     );
+    const customList = Array.isArray(options?.customYouTubeChannels)
+      ? options.customYouTubeChannels.filter(c => Boolean(c?.channelId))
+      : [];
+    const customPick: CuratedYoutubeChannelSeed[] = [];
+    if (customList.length > 0) {
+      for (let k = 0; k < Math.min(2, customList.length); k++) {
+        const ch = customList[(page + k) % customList.length];
+        if (!curatedPick.some(c => c.channelId === ch.channelId)) {
+          customPick.push({
+            channelId: ch.channelId,
+            name: ch.title || 'Abonnierter Kanal',
+            language: 'en'
+          });
+        }
+      }
+    }
+    const selectedChannels = [...customPick, ...curatedPick].slice(0, 5);
 
     const lemmyPage = (page % 5) + 1;
     const lemmyUrl = `https://lemmy.world/api/v3/post/list?community_name=documentaries&sort=Hot&limit=15&page=${lemmyPage}`;
@@ -2671,6 +2700,7 @@ export class SubchannelFlourishService {
       force?: boolean;
       existingItems?: FeedItem[];
       existingIds?: Set<string>;
+      customYouTubeChannels?: { channelId: string; title: string }[];
       credentials?: AiCredentials;
       skipNetworkInTests?: boolean;
       onProgress?: (pct: number, label: string) => void;
@@ -2822,7 +2852,8 @@ export class SubchannelFlourishService {
                 targetCount: options?.targetCount,
                 force,
                 existingIds: preExistingIds,
-                existingUrls: preExistingUrls
+                existingUrls: preExistingUrls,
+                customYouTubeChannels: options?.customYouTubeChannels
               })
             ]);
             specialistItems = [...liveYt, ...snapshotYt];

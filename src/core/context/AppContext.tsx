@@ -37,6 +37,12 @@ import { OpenWebHarvester } from '../ingestion/openWebHarvester';
 import { appearanceHistoryService, AppearanceRecord } from '../data/appearanceHistoryService';
 import { BackupService } from '../data/backupService';
 import { RaindropService, RaindropSyncResult } from '../raindrop/raindropService';
+import {
+  deriveTasteFromYouTubeTakeout,
+  mergeYouTubeTasteIntoProfile,
+  parseYouTubeTakeoutContent,
+  YouTubeTasteDerivation
+} from '../youtube/youtubeTakeoutService';
 import { isYouTubeShortEntry } from '../ingestion/rssParser';
 import { FeatureModuleId, isFeatureEnabled } from '../modules/featureRegistry';
 import { loadScoutBriefing } from '../scout/geminiScoutService';
@@ -373,6 +379,14 @@ interface AppContextValue {
     collectionId?: number;
     saveToLibrary?: boolean;
   }) => Promise<RaindropSyncResult>;
+  importYouTubeTakeout: (
+    rawContent: string,
+    fileName?: string
+  ) => Promise<{ success: boolean; derivation?: YouTubeTasteDerivation; error?: string }>;
+  clearYouTubeTakeoutChannels: () => Promise<void>;
+  applyTasteCalibration: (
+    decisions: { item: FeedItem; verdict: 'like' | 'dislike' | 'skip' }[]
+  ) => Promise<{ likedCount: number; dislikedCount: number }>;
 }
 
 const DISMISSED_ITEMS_STORAGE_KEY = '@atem:dismissed_items:v1';
@@ -2147,6 +2161,88 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [scheduleFeedRecompute]
   );
 
+  const importYouTubeTakeout = useCallback(
+    async (
+      rawContent: string,
+      fileName?: string
+    ): Promise<{ success: boolean; derivation?: YouTubeTasteDerivation; error?: string }> => {
+      try {
+        const parsed = parseYouTubeTakeoutContent(rawContent, fileName);
+        if (parsed.channels.length === 0 && parsed.videos.length === 0) {
+          return {
+            success: false,
+            error:
+              'Keine YouTube-Abos oder Video-Signale erkannt. Erwartet wird Google Takeout (subscriptions.csv, Liked videos.csv oder watch-history.json).'
+          };
+        }
+        const derivation = deriveTasteFromYouTubeTakeout(parsed);
+        const committed = await userProfileRepository.updateProfile(curr =>
+          mergeYouTubeTasteIntoProfile(curr, derivation)
+        );
+        latestProfileRef.current = committed;
+        setProfile(committed);
+        void BackupService.saveAutoBackup();
+        await scheduleFeedRecompute(committed, latestInteractionsRef.current);
+        return { success: true, derivation };
+      } catch (e: unknown) {
+        return {
+          success: false,
+          error: e instanceof Error ? e.message : 'YouTube-Import fehlgeschlagen.'
+        };
+      }
+    },
+    [scheduleFeedRecompute]
+  );
+
+  const clearYouTubeTakeoutChannels = useCallback(async () => {
+    const committed = await userProfileRepository.updateProfile(curr => ({
+      ...curr,
+      subscribedYouTubeChannels: []
+    }));
+    latestProfileRef.current = committed;
+    setProfile(committed);
+    void BackupService.saveAutoBackup();
+    await scheduleFeedRecompute(committed, latestInteractionsRef.current);
+  }, [scheduleFeedRecompute]);
+
+  const applyTasteCalibration = useCallback(
+    async (
+      decisions: { item: FeedItem; verdict: 'like' | 'dislike' | 'skip' }[]
+    ): Promise<{ likedCount: number; dislikedCount: number }> => {
+      let workingProfile = latestProfileRef.current;
+      let likedCount = 0;
+      let dislikedCount = 0;
+
+      for (const decision of decisions) {
+        if (!decision?.item || decision.verdict === 'skip') continue;
+        if (decision.verdict === 'like') {
+          likedCount++;
+          const res = await RecursiveLearningEngine.recordInteractionEvent(workingProfile, decision.item, 'upvote');
+          workingProfile = res.updatedProfile;
+        } else if (decision.verdict === 'dislike') {
+          dislikedCount++;
+          const res = await RecursiveLearningEngine.recordInteractionEvent(workingProfile, decision.item, 'downvote');
+          workingProfile = res.updatedProfile;
+        }
+      }
+
+      if (likedCount > 0 || dislikedCount > 0) {
+        const committed = await userProfileRepository.updateProfile(curr => ({
+          ...curr,
+          derivedWeights: workingProfile.derivedWeights,
+          feedbackMemory: workingProfile.feedbackMemory
+        }));
+        latestProfileRef.current = committed;
+        setProfile(committed);
+        void BackupService.saveAutoBackup();
+        await scheduleFeedRecompute(committed, latestInteractionsRef.current);
+      }
+
+      return { likedCount, dislikedCount };
+    },
+    [scheduleFeedRecompute]
+  );
+
   const updateReadingPrefOptimistic = useCallback(async (
     patch: Partial<UserProfile['readingPreferences']>,
     errorLabel: string
@@ -2401,7 +2497,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       getPairingBundle,
       scheduleCloudSyncPush,
       registerRenderedFeedIds,
-      importRaindropBookmarks
+      importRaindropBookmarks,
+      importYouTubeTakeout,
+      clearYouTubeTakeoutChannels,
+      applyTasteCalibration
     }),
     [
       isHydrated,
@@ -2505,7 +2604,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       getPairingBundle,
       scheduleCloudSyncPush,
       registerRenderedFeedIds,
-      importRaindropBookmarks
+      importRaindropBookmarks,
+      importYouTubeTakeout,
+      clearYouTubeTakeoutChannels,
+      applyTasteCalibration
     ]
   );
 

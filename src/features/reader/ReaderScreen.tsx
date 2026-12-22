@@ -59,6 +59,7 @@ import {
 import { AtmenSymbol } from '../../ui/components/AtmenSymbol';
 import { openExternalInBrowser } from '../../core/utils/externalBrowser';
 import { loadAiCredentials, hasAiConfiguration } from '../../core/ai/atmenAiClient';
+import { RecursiveLearningEngine } from '../../core/recommendations/recursiveLearningEngine';
 
 export const ReaderScreen: React.FC = () => {
   const {
@@ -265,6 +266,22 @@ export const ReaderScreen: React.FC = () => {
       void flushReadingProgress();
     };
   }, [flushReadingProgress]);
+
+  // Sustained Reading Dwell Learning (>= 25s active read strengthens creator, domain & concept weights)
+  const activeDwellArticleRef = useRef(selectedArticle);
+  activeDwellArticleRef.current = selectedArticle;
+  const activeDwellId = selectedArticle?.id;
+  useEffect(() => {
+    if (!activeDwellId) return;
+    const openedAtMs = Date.now();
+    return () => {
+      const articleAtClose = activeDwellArticleRef.current;
+      const elapsedSeconds = Math.round((Date.now() - openedAtMs) / 1000);
+      if (articleAtClose && elapsedSeconds >= 25) {
+        RecursiveLearningEngine.recordReadingDwell(articleAtClose, elapsedSeconds);
+      }
+    };
+  }, [activeDwellId]);
 
   const handleClose = useCallback(() => {
     closeArticle();

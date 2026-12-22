@@ -5543,6 +5543,126 @@ const ACTIVE_CORE_SOURCES: RawFeedSource[] = [
     "defaultEvidenceTier": "publisher_excerpt",
     "defaultAuthor": "LEMMiNO",
     "language": "en"
+  },
+  {
+    "id": "yt-asianometry",
+    "name": "Asianometry (Semiconductors, Tech History & Economics)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC1LpsuAUaKoMzzJSEt5WImw",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "ai_apple", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Asianometry",
+    "language": "en"
+  },
+  {
+    "id": "yt-adam-neely",
+    "name": "Adam Neely (Music Theory & Sonic Science)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCnkp4xDOwqqJD7sSM3xdUiQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "sound_synthesis"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Adam Neely",
+    "language": "en"
+  },
+  {
+    "id": "yt-nahre-sol",
+    "name": "Nahre Sol (Composition & Musical Craft)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC8R8FRt1KcPiR-rtAflXmeg",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "sound_synthesis", "art_aesthetics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Nahre Sol",
+    "language": "en"
+  },
+  {
+    "id": "yt-every-frame",
+    "name": "Every Frame a Painting (Cinema & Visual Craft)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCjFqcJQXGZ6T6sxyFB-5i6A",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "art_aesthetics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Tony Zhou & Taylor Ramos",
+    "language": "en"
+  },
+  {
+    "id": "yt-coldfusion",
+    "name": "ColdFusion (Technology, AI & Innovation History)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC4QZ_LsYcvcq7qOsOhpAX4A",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "ai_apple"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Dagogo Altraide",
+    "language": "en"
+  },
+  {
+    "id": "yt-astrum",
+    "name": "Astrum (Deep Space & Planetary Science)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC-9b7aDP6ZN0coj9-xFnrtw",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Astrum",
+    "language": "en"
+  },
+  {
+    "id": "yt-the-b1m",
+    "name": "The B1M (Architecture & Urban Engineering)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UC6n8I1UDTKP1IWjQMg6_TwA",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "art_aesthetics", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "The B1M",
+    "language": "en"
+  },
+  {
+    "id": "yt-dw-documentary",
+    "name": "DW Documentary (Society & Global Investigations)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCW39zufHfsuGgpLviKh297Q",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Deutsche Welle",
+    "language": "en"
+  },
+  {
+    "id": "yt-12tone",
+    "name": "12tone (Music Theory & Harmonic Analysis)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCTUtqcDkzw7bisadh6AOx5w",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "sound_synthesis"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "12tone",
+    "language": "en"
+  },
+  {
+    "id": "yt-ahoy",
+    "name": "Ahoy (Media Design, Icons & Digital History)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCE1jXbVAGJQEORz9nZqb5bQ",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "art_aesthetics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "Stuart Brown",
+    "language": "en"
+  },
+  {
+    "id": "yt-kaptainkristian",
+    "name": "kaptainkristian (Visual Culture & Storytelling)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCuPgdqQKpq4T4zeqmTelnFg",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "art_aesthetics"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "kaptainkristian",
+    "language": "en"
+  },
+  {
+    "id": "yt-caspianreport",
+    "name": "CaspianReport (Geopolitics & Systems Analysis)",
+    "url": "https://www.youtube.com/feeds/videos.xml?channel_id=UCwnKziETDbHJtx78nIkfYug",
+    "primaryTopic": "youtube_gems",
+    "topics": ["youtube_gems", "science_society"],
+    "defaultEvidenceTier": "publisher_excerpt",
+    "defaultAuthor": "CaspianReport",
+    "language": "en"
   }
 ];
 

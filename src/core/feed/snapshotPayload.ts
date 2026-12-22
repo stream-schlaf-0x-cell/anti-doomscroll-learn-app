@@ -161,7 +161,11 @@ export function compactItemForSnapshot(
 
     if (val === '' && OPTIONAL_EMPTY_STRING_KEYS_SET.has(key)) continue;
     if (val === false && OPTIONAL_FALSE_BOOLEAN_KEYS_SET.has(key)) continue;
-    if ((key === 'targetEditions' || key === 'corroboratingSources') && Array.isArray(val) && val.length === 0) {
+    if (
+      (key === 'targetEditions' || key === 'corroboratingSources' || key === 'communityHighlights') &&
+      Array.isArray(val) &&
+      val.length === 0
+    ) {
       continue;
     }
 

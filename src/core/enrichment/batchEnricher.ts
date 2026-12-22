@@ -880,9 +880,15 @@ export function isAccessibleHealthLongevityItem(item: Partial<FeedItem> | null |
   return ACCESSIBLE_HUMAN_HEALTH_SIGNAL_REGEX.test(fullText);
 }
 
+const ROUTINE_ROUNDUP_OR_CHANGELOG_REGEX =
+  /^(?:mini-?heap\b|weekly\s+(?:links|roundup|digest)\b|links\s+for\b|monthly\s+roundup\b|open\s+thread\b|weekend\s+thread\b|our\s+scholarly\s+recommendations\s+of\s+20\d\d\b|best\s+of\s+20\d\d\s+links\b|sunday\s+links\b|link\s+roundup\b)|\b(?:datasette\s+advent|advent\s+day\s+\d+|converts?\s+sample\s+packs\s+to\s+mono|release\s+notes|changelog|beta\s+\d+\.\d+|vst3?\s+update|plugin\s+update|now\s+available\s+for\s+(?:macos|windows|ios|linux))\b/i;
+
+const FOOTBALL_OR_FANSCENE_REGEX =
+  /\b(?:dynamo\s+dresden|fanszene|ultras|fußballfans?|fankultur|stadien?|bundesliga-?fans?)\b/i;
+
 /**
  * Rejects robotic Hacker News templates, bare version release notes (e.g. "Ggml v1.0.0"),
- * and obscure CLI/terminal micro-posts without general intellectual value.
+ * routine link roundups ("Mini-Heap"), plugin/tool changelogs, and obscure CLI/terminal micro-posts.
  */
 export function isCrypticOrLowValueAggregatorStub(item: Partial<FeedItem> | null | undefined): boolean {
   if (!item) return true;
@@ -893,6 +899,10 @@ export function isCrypticOrLowValueAggregatorStub(item: Partial<FeedItem> | null
     /Originalbeitrag bei [^\n]+? zum Thema/i.test(rawBlob) ||
     /Der Fokus liegt auf den strukturellen Hintergründen, technischen Grundlagen und langfristigen Konsequenzen/i.test(rawBlob)
   ) {
+    return true;
+  }
+
+  if (ROUTINE_ROUNDUP_OR_CHANGELOG_REGEX.test(title)) {
     return true;
   }
 
@@ -1241,6 +1251,7 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
     item.format === 'art_showcase' &&
     !/\b(trump|biden|putin|nvidia\s+ceo|bizarre\s+.*meme|cheetah\s+cubs|on\s+camera\s+at\s+the\s+zoo)\b/i.test(title);
   const hasExplicitPhilosophy = EXPLICIT_PHILOSOPHY_ETHICS_REGEX.test(`${title} ${routingText}`);
+  const isFootballOrFanSceneTopic = FOOTBALL_OR_FANSCENE_REGEX.test(`${title} ${routingText}`);
   const isFactCheckPoliticalOutlet = FACTCHECK_OR_BREAKING_POLITICS_DOMAIN_REGEX.test(
     `${item.sourceDomain || ''} ${item.canonicalUrl || ''} ${publisherName}`
   );
@@ -1312,6 +1323,7 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
     !isAggregatorItem &&
     !isPartyPolitics &&
     !isProtestOrPolitical &&
+    !isFootballOrFanSceneTopic &&
     !isMisplacedInKunstGalerie &&
     !isMisplacedInHealthLongevity &&
     !isNonAudioInSynth &&
@@ -1335,6 +1347,7 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
 
   const shouldRouteToPolicyChannel =
     isPartyPolitics ||
+    isFootballOrFanSceneTopic ||
     (isProtestOrPolitical && !hasExplicitPhilosophy && !hasExplicitAiTitle);
 
   let correctedTopic: TopicTag = shouldRouteToPolicyChannel
@@ -1819,6 +1832,11 @@ export function classifyTopicDeterministically(
     )
   ) {
     return 'contemplation_mind';
+  }
+
+  // Football / Fan-Scene / Ultra news -> Society & Politics, never Dialektik/Philosophy
+  if (FOOTBALL_OR_FANSCENE_REGEX.test(combined)) {
+    return 'science_society';
   }
 
   // Philosophy & Ethics
