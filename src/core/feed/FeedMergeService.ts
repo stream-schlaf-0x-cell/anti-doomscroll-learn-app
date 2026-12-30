@@ -60,8 +60,6 @@ export class FeedMergeService {
       }
     }
 
-    const inserted: FeedItem[] = [];
-    const updated: FeedItem[] = [];
     const insertedIds: string[] = [];
     const updatedIds: string[] = [];
     const rejectedReasons: Record<string, number> = options.telemetry?.rejectedCount
@@ -96,8 +94,17 @@ export class FeedMergeService {
       const existingMatch = existingById || existingByUrl || existingByTitle;
 
       if (existingMatch) {
-        // Check if content genuinely changed
+        // A reliable publication timestamp can arrive after an undated RSS stub.
+        const hasBetterDate = existingMatch.publicationDateReliable === false &&
+          validatedItem.publicationDateReliable !== false && Number.isFinite(Date.parse(validatedItem.publishedAt));
         const isContentChanged =
+          hasBetterDate ||
+          (validatedItem.imageUrl !== undefined && validatedItem.imageUrl !== existingMatch.imageUrl) ||
+          (validatedItem.space !== undefined && validatedItem.space !== existingMatch.space) ||
+          (validatedItem.cardTakeaways !== undefined &&
+            JSON.stringify(validatedItem.cardTakeaways) !== JSON.stringify(existingMatch.cardTakeaways)) ||
+          (validatedItem.communityHighlights !== undefined &&
+            JSON.stringify(validatedItem.communityHighlights) !== JSON.stringify(existingMatch.communityHighlights)) ||
           validatedItem.articleBody !== existingMatch.articleBody ||
           validatedItem.body !== existingMatch.body ||
           validatedItem.title !== existingMatch.title ||
@@ -111,12 +118,9 @@ export class FeedMergeService {
 
         if (isContentChanged) {
           const firstSeenAt = existingMatch.firstSeenAt || existingMatch.publishedAt;
-          const publicationDateReliable = existingMatch.publicationDateReliable !== undefined
-            ? existingMatch.publicationDateReliable
-            : validatedItem.publicationDateReliable;
-          const publishedAt = (existingMatch.publicationDateReliable !== false && existingMatch.publishedAt)
-            ? existingMatch.publishedAt
-            : (validatedItem.publicationDateReliable !== false ? validatedItem.publishedAt : existingMatch.publishedAt);
+          const publicationDateReliable = hasBetterDate ? true :
+            (existingMatch.publicationDateReliable ?? validatedItem.publicationDateReliable);
+          const publishedAt = hasBetterDate ? validatedItem.publishedAt : existingMatch.publishedAt;
           const historicalYearOrEra = existingMatch.historicalYearOrEra || validatedItem.historicalYearOrEra;
 
           const mergedItem: FeedItem = {
@@ -131,7 +135,8 @@ export class FeedMergeService {
             curatedAt: new Date().toISOString()
           };
           existingMap.set(existingMatch.id, mergedItem);
-          updated.push(mergedItem);
+          if (mergedItem.canonicalUrl) existingUrlMap.set(normalizeUrlKey(mergedItem.canonicalUrl), mergedItem.id);
+          if (normTitle.length > 5) existingTitleMap.set(normTitle, mergedItem.id);
           updatedIds.push(existingMatch.id);
         } else {
           duplicateCount++;
@@ -155,27 +160,26 @@ export class FeedMergeService {
           existingTitleMap.set(flaggedTitleKey, flaggedItem.id);
         }
 
-        inserted.push(flaggedItem);
         insertedIds.push(flaggedItem.id);
       }
     }
 
     options.onProgress?.('3/3: Ergebnisse bewerten und einfügen …', 1.0);
 
-    // Order: If user-initiated, place newly inserted items at the very top
-    const remainingItems = currentItems
-      .filter(item => !insertedIds.includes(item.id))
-      .map(item => existingMap.get(item.id) || item);
-
-    const mergedItems = [...inserted.map(item => existingMap.get(item.id) || item), ...remainingItems];
+    // Insertions cannot match an existing ID. Resolve each final value once
+    // so a later correction within this batch is reflected at the original position.
+    const mergedItems = [
+      ...insertedIds.map(id => existingMap.get(id)!),
+      ...currentItems.map(item => existingMap.get(item.id) ?? item)
+    ];
 
     const operationResult = opManager.completeOperation(
       {
         operationId: trackedOp.operationId,
         fetchedCount: options.telemetry?.candidateCount ?? candidates.length,
         candidateCount: options.telemetry?.candidateCount ?? candidates.length,
-        insertedCount: inserted.length,
-        updatedCount: updated.length,
+        insertedCount: insertedIds.length,
+        updatedCount: updatedIds.length,
         duplicateCount,
         rejectedCount,
         insertedIds,

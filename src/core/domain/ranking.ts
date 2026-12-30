@@ -1,3 +1,4 @@
+import { applyArticleVote } from './vote';
 import {
   FeedItem,
   UserProfile,
@@ -10,6 +11,7 @@ import {
 import { SeenImpressionRecord } from '../data/seenImpressionsService';
 import { isSupportedFeedLanguage, IRRELEVANT_WETLAB_OR_NICHE_ACADEMIC_REGEX } from '../enrichment/batchEnricher';
 import { isBrightWebFlagshipItem } from '../ingestion/brightWebAdapters';
+import { isRoutineNotice, readingSignals } from '../recommendations/readingSignals';
 import { RecursiveLearningEngine } from '../recommendations/recursiveLearningEngine';
 
 export interface ScoreBreakdown {
@@ -27,6 +29,12 @@ export interface ScoreBreakdown {
   authorBoost: number;
   credibilityBonus?: number;
   manipulativeDampener?: number;
+  readingBonus?: number;
+  discoveryEligible?: boolean;
+  practical?: boolean;
+  aiDevelopment?: boolean;
+  discoveryTarget?: number;
+  discoveryReason?: string;
   totalScore: number;
   explanation: string;
   primaryReason: string;
@@ -122,16 +130,13 @@ export function getNormalizedPublisherKey(item: FeedItem): string {
  */
 export function isArdSource(item: FeedItem): boolean {
   const pub = (item.sourceReferences?.[0]?.publisher || item.sourceBroadcasterName || '').toLowerCase().trim();
-  const dom = (item.sourceDomain || '').toLowerCase();
-  const url = (item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '').toLowerCase();
+  const broadcaster = /^(?:https?:\/\/)?(?:[\w-]+\.)*(?:tagesschau|ard)\.de(?:[/:?#]|$)/i;
   return (
     pub.includes('tagesschau') ||
     pub.includes('ard-aktuell') ||
     /(^|[^a-z])ard([^a-z]|$)/.test(pub) ||
-    dom.includes('tagesschau.de') ||
-    dom.includes('ard.de') ||
-    url.includes('tagesschau.de') ||
-    url.includes('ard.de')
+    broadcaster.test(item.sourceDomain || '') ||
+    broadcaster.test(item.canonicalUrl || item.sourceReferences?.[0]?.originalUrl || '')
   );
 }
 
@@ -157,7 +162,7 @@ export function isBalancingSource(item: FeedItem): boolean {
 }
 
 const SAXONY_REGIONAL_REGEX =
-  /sachsen|dresden|leipzig|mdr|neustadt-gefl[üu]ster|neustadt-ticker\.de|leipziger zeitung|l-iz\.de|\bl-iz\b|kreuzer leipzig|kreuzer-leipzig\.de|leipziger volkszeitung|lvz\.de|\blvz\b|chemnitz|lausitz|erzgebirge|regions=14/i;
+  /\bsachsen(?:s|weit)?\b(?![- ]anhalt)|\bsächsisch\w*|\bdresden|\bleipzig|\bmdr\b|neustadt-gefl[üu]ster|neustadt-ticker\.de|leipziger zeitung|l-iz\.de|\bl-iz\b|kreuzer leipzig|kreuzer-leipzig\.de|leipziger volkszeitung|lvz\.de|\blvz\b|chemnitz|lausitz|erzgebirge|regions=14/i;
 
 /**
  * Detects Dresden, Leipzig & Saxony regional news and local editorial outlets.
@@ -297,7 +302,7 @@ export function scoreFeedItem(
   if (pref === 'quick') {
     readingTimeFit = mins <= 2 ? 1.0 : mins <= 4 ? 0.65 : 0.30;
   } else if (pref === 'balanced') {
-    readingTimeFit = mins >= 1 && mins <= 5 ? 1.0 : 0.8;
+    readingTimeFit = mins <= 5 ? 1.0 : mins <= 12 ? 0.8 : mins <= 25 ? 0.6 : 0.35;
   } else if (pref === 'deep') {
     readingTimeFit = mins >= 4 ? 1.0 : mins >= 2 ? 0.65 : 0.30;
   }
@@ -340,37 +345,12 @@ export function scoreFeedItem(
   // Tier A / B Credibility bonus: public service broadcasting, wire services, science journals, fact checkers
   const pubNorm = (item.sourceReferences?.[0]?.publisher || item.sourceBroadcasterName || item.sourceDomain || '').toLowerCase();
   let credibilityBonus = 0;
-  if (
-    pubNorm.includes('tagesschau') ||
-    pubNorm.includes('deutschlandfunk') ||
-    pubNorm.includes('zdf') ||
-    pubNorm.includes('br24') ||
-    pubNorm.includes('dpa') ||
-    pubNorm.includes('reuters') ||
-    pubNorm.includes('correctiv') ||
-    pubNorm.includes('mimikama') ||
-    pubNorm.includes('nature') ||
-    pubNorm.includes('science') ||
-    pubNorm.includes('arxiv') ||
-    pubNorm.includes('pubmed') ||
-    pubNorm.includes('destatis') ||
-    pubNorm.includes('eurostat') ||
-    pubNorm.includes('rki') ||
-    pubNorm.includes('who') ||
-    pubNorm.includes('edpb') ||
-    pubNorm.includes('eff')
-  ) {
-    credibilityBonus = 0.12;
-  } else if (
-    pubNorm.includes('heise') ||
-    pubNorm.includes('spektrum') ||
-    pubNorm.includes('quanta') ||
-    pubNorm.includes('aeon') ||
-    pubNorm.includes('psyche') ||
-    pubNorm.includes('mit tech') ||
-    pubNorm.includes('stanford')
-  ) {
-    credibilityBonus = 0.06;
+  if (!item.externalCommunityScore && item.sourceTrustLevel !== 'community_curated') {
+    if (/\b(?:tagesschau|deutschlandfunk|zdf|br24|dpa|reuters|correctiv|mimikama|nature|arxiv|pubmed|destatis|eurostat|rki|who|edpb|eff)\b|^science(?:\.org)?$/i.test(pubNorm)) {
+      credibilityBonus = 0.12;
+    } else if (/\b(?:heise|spektrum|quanta|aeon|psyche|mit tech\w*|stanford)\b/i.test(pubNorm)) {
+      credibilityBonus = 0.06;
+    }
   }
   editorialValue = Math.min(1, editorialValue + credibilityBonus);
 
@@ -525,6 +505,29 @@ export function scoreFeedItem(
   // Skip-aware Creator & Concept Attention Resonance (learned locally from skips & dwell)
   const conceptCreatorAdj = RecursiveLearningEngine.getCachedConceptAndCreatorAdjustment(item);
 
+  // Favor readable connections between interests without rewarding tag stuffing.
+  // Never infer that a muted source or an explicitly rejected article is a discovery.
+  const material = readingSignals(item);
+  const matched = material.topics.filter(t => getEffectiveTopicWeight(profile, t) >= 0.6);
+  const rejected = isMutedByTrust || interaction?.feedback === 'less_like_this' ||
+    interaction?.feedback === 'already_known' || interaction?.voteScore === -1 ||
+    Boolean(profile.mutedSources?.some(source => {
+      const key = source.toLowerCase().trim().replace(/^www\./, '');
+      return key && [normDomain, urlHost, lowerPublisher].some(s => s === key || s.endsWith('.' + key));
+    }));
+  const readingBonus = material.substantial && !rejected && !manipulativeDampener
+    ? (0.055 + Math.min(2, matched.length) * 0.045) * readingTimeFit * (pref === 'quick' ? 0.5 : 1)
+    : 0;
+  const available = !rejected && !material.notice && !manipulativeDampener &&
+    !interaction?.completedAt && !signals?.completedReadIds?.includes(item.id) && item.evidenceTier !== 'metadata_only';
+  const practical = available && material.practice && primaryWeight >= 0.5;
+  const aiDevelopment = available && material.aiDevelopment && matched.includes('ai_apple') &&
+    isReliableDate && pubTime <= nowTime && hoursOld <= 72;
+  const discoveryTarget = Math.min(1, (profile.feedMixRatio?.serendipityRatio ?? 0.2) +
+    (profile.feedMixRatio?.socraticRatio ?? 0.2));
+  const discoveryEligible = available &&
+    (item.curationScore != null ? item.curationScore >= 7.5 : material.substantial);
+
   // Weighted Composite Score (Daily freshness + organic feedback & similarity carry strong leverage)
   let rawScore =
     topicMatch * 0.23 +
@@ -536,9 +539,10 @@ export function scoreFeedItem(
     behavioralAdjustment * 0.04 +
     similarityDelta * 0.45 +
     trustDelta * 0.35 +
-    attentionAdjustment +
+    // A publisher and its domain can represent the very same passive signal.
+    Math.max(-0.15, Math.min(0.15, attentionAdjustment + conceptCreatorAdj)) +
     communityResonanceBonus +
-    conceptCreatorAdj;
+    readingBonus;
 
   // Direct explicit interaction overrides on the item itself
   if (isMutedByTrust) {
@@ -571,27 +575,41 @@ export function scoreFeedItem(
     rawScore += 0.14;
   }
 
+  rawScore *= 1 - manipulativeDampener;
   const totalScore = Math.round(rawScore * 1000) / 1000;
 
   const topicLabel = getTopicLabel(item.primaryTopic);
-  const publisherName = item.sourceReferences[0]?.publisher || 'Verifizierte Quelle';
+  const publisherName = item.sourceReferences[0]?.publisher || item.sourceDomain || 'Quelle unbekannt';
   const primaryReason = `Affinität zu ${topicLabel} (${Math.round(primaryWeight * 100)}%)`;
   const secondaryReason = `${publisherName} • ~${mins} Min. Lesezeit`;
   const explanation = `${primaryReason} • ${secondaryReason}`;
 
   const whyFactors: string[] = [
-    `Themen-Resonanz (${topicLabel}): ${Math.round(topicMatch * 100)}%`,
-    `Aktualität & Quelle (${publisherName}): ${Math.round(freshness * 100)}%`,
-    `Explizites Feedback-Signal: ${Math.round(feedbackAdjustment * 100)}%`,
-    `Format & Lesezeit (~${mins} Min.): ${Math.round(readingTimeFit * 100)}%`
+    `${topicLabel} · Themengewicht ${Math.round(topicMatch * 100)} %`,
+    isReliableDate && Number.isFinite(pubTime)
+      ? `${publisherName} · veröffentlicht am ${new Date(pubTime).toLocaleDateString('de-DE')}`
+      : `${publisherName} · Veröffentlichungsdatum unsicher`,
+    feedbackAdjustment === 0.5 ? 'Bisher kein Ausschlag durch Feedback' :
+      feedbackAdjustment > 0.5 ? 'Dein Feedback spricht für diesen Beitrag' : 'Dein Feedback senkt die Priorität',
+    `Etwa ${mins} Min. Lesezeit · ${readingTimeFit >= 0.8 ? 'passt zu deiner Zeitwahl' : 'weicht von deiner Zeitwahl ab'}`
   ];
 
+  if (readingBonus > 0) {
+    if (matched.length > 1) {
+      whyFactors.unshift(`Verbindet ${matched.slice(0, 2).map(getTopicLabel).join(' und ')}.`);
+    } else if (matched.length) {
+      whyFactors.unshift(`Der Text greift dein Interesse an ${getTopicLabel(matched[0])} auf.`);
+    }
+    whyFactors.push('Im Reader liegt ein längerer Textabschnitt vor.');
+  }
+  if (aiDevelopment) whyFactors.unshift('Aktueller Beitrag zu KI-Modellen oder Anwendungen aus den letzten drei Tagen.');
+  if (practical) whyFactors.unshift(`Möglicher Praxisimpuls aus dem Bereich ${topicLabel}.`);
   if (hasSaxonyRegionalBoost) {
-    whyFactors.push('Regionaler Fokus (Dresden / Leipzig / Sachsen): +14%');
+    whyFactors.push('Regionaler Bezug zu Sachsen');
   }
 
   if (credibilityBonus >= 0.08) {
-    whyFactors.push(`Hohe Quellen-Reliabilität: Tier A Verifikation (+${Math.round(credibilityBonus * 100)}%)`);
+    whyFactors.push('Der Quellenname stimmt mit der redaktionellen Auswahlliste überein.');
   }
   if (typeof learnedTrust === 'number' && Math.abs(learnedTrust - 1.0) >= 0.08) {
     const pct = Math.round((learnedTrust - 1.0) * 100);
@@ -599,14 +617,14 @@ export function scoreFeedItem(
     whyFactors.push(`Gelerntes Quellen-Vertrauen: ${sign}${pct}%`);
   }
   if (Math.abs(attentionAdjustment) >= 0.02) {
-    const pct = Math.round(attentionAdjustment * 100);
-    const sign = pct > 0 ? '+' : '';
-    whyFactors.push(`Aufmerksamkeits-Resonanz: ${sign}${pct}%`);
+    whyFactors.push(attentionAdjustment > 0
+      ? 'Du hast dich öfter mit Beiträgen dieser Quelle beschäftigt.'
+      : 'Du hast Beiträge dieser Quelle häufig übersprungen.');
   }
   if (Math.abs(conceptCreatorAdj) >= 0.03) {
-    const pct = Math.round(conceptCreatorAdj * 100);
-    const sign = pct > 0 ? '+' : '';
-    whyFactors.push(`Geschmacks- & Creator-Resonanz: ${sign}${pct}%`);
+    whyFactors.push(conceptCreatorAdj > 0
+      ? 'Du liest häufig Beiträge mit ähnlichen Begriffen oder vom selben Autor.'
+      : 'Du hast ähnliche Beiträge oft übersprungen.');
   }
   if (communityResonanceBonus > 0) {
     const platform = item.externalCommunityScore?.platform || 'Community';
@@ -639,6 +657,11 @@ export function scoreFeedItem(
       authorBoost,
       credibilityBonus,
       manipulativeDampener,
+      readingBonus,
+      discoveryEligible,
+      practical,
+      aiDevelopment,
+      discoveryTarget,
       totalScore,
       explanation,
       primaryReason,
@@ -1242,93 +1265,122 @@ export function rankBloomScrollFeed(
   // Sort initial candidates by personal score + freshness
   remaining.sort((a, b) => (b.score || 0) - (a.score || 0));
 
-  const nonArtFreshCount = remaining.filter(it => {
-    if (isArtShowcaseItem(it) || it.format === 'meme' || isNonArtVaultItem(it)) {
-      return false;
-    }
-    if (it.publicationDateReliable === false) return false;
-    const t = new Date(it.publishedAt).getTime();
-    return !isNaN(t) && t > 0 && (nowMs - t) <= 14 * 24 * 3600 * 1000;
-  }).length;
-  const guardTopArtSlots = nonArtFreshCount >= 10;
+  // All text, URL and date work is scoped to one ranking pass. No stale global
+  // cache if a source updates an existing item or the clock crosses a threshold.
+  const pool = remaining.map(item => {
+    const space = getEffectiveSpaceHandle(item);
+    const art = isArtShowcaseItem(item);
+    const rhythm = getCardRhythmFormat(item);
+    const publishedMs = Date.parse(item.publishedAt);
+    const reliable = item.publicationDateReliable !== false && publishedMs > 0;
+    const ageHours = reliable ? Math.max(0, (nowMs - publishedMs) / 3600_000) : Infinity;
+    const datedText = !art && item.format !== 'meme';
+    const daily = item.format === 'sourced_update' || item.isDailyEdition ||
+      item.sourceTrustLevel === 'public_broadcaster' || item.sourceDomain === 'tagesschau.de';
+    const newsAge = daily && publishedMs > 0 ? (nowMs - publishedMs) / 3600_000 : 0;
+    const seen = options?.seenRecords?.get(item.id);
+    return {
+      item,
+      space,
+      rhythm,
+      art,
+      visual: art || rhythm === 'visual_art',
+      meme: item.primaryTopic === 'memes_satire' || item.format === 'meme' || item.format === 'comic' || space === 'c/memes',
+      video: space === 'c/youtube' || item.format === 'youtube_gem',
+      teaching: item.isTeachingRelated || item.primaryTopic === 'german_didactics',
+      community: (item.externalCommunityScore?.points ?? 0) >= 50 || Boolean(item.communityHighlights?.length),
+      publisher: getNormalizedPublisherKey(item),
+      domain: getDomainDiversityKey(item),
+      ard: isArdSource(item),
+      aggregator: isAggregatorItem(item),
+      newVoice: isBrightWebFlagshipItem(item) || item.sourceTrustLevel === 'deep_essay' || item.format === 'youtube_gem',
+      balancing: isBalancingSource(item),
+      regional: matchesSaxonyRegion(item),
+      archive: isNonArtVaultItem(item) || (!art && item.isStaticFallback),
+      notice: isRoutineNotice(item.title),
+      practical: item.scoreBreakdown?.practical,
+      aiDevelopment: item.scoreBreakdown?.aiDevelopment,
+      image: Boolean(item.imageUrl && item.hasAuthenticImage !== false && !item.imageUrl.includes('images.unsplash.com')),
+      seenBefore: seen && nowMs - Date.parse(seen.firstSeenAt) > 20 * 60 * 1000,
+      seenThisSession: options?.seenItemIds?.has(item.id),
+      newsDecay: newsAge > 36 ? Math.min(6, (newsAge - 36) / 12) : 0,
+      ageHours,
+      datedText,
+      fresh: datedText && ageHours <= 48
+    };
+  });
 
-  const selected: ScoredFeedItem[] = [];
-  const SLIDING_WINDOW = 6;
-  const DIVERSITY_WINDOW = 30;
+  // Measure diversity against what personal scores would have put first,
+  // before the publisher, topic and format constraints are applied.
+  const leaders = new Map<TopicTag, number>();
+  for (const { item } of pool.slice(0, 30)) {
+    leaders.set(item.primaryTopic, (leaders.get(item.primaryTopic) ?? 0) + 1);
+  }
+  const mainSubjects = new Set([...leaders].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([topic]) => topic));
+  const discoveryTarget = pool[0]?.item.scoreBreakdown?.discoveryTarget ?? 0.4;
+  const widensMix = (row: typeof pool[number]) => row.item.scoreBreakdown?.discoveryEligible &&
+    (row.item.isChallengingPerspective || !mainSubjects.has(row.item.primaryTopic));
+  const guardTopArtSlots = pool.filter(c => c.datedText && c.ageHours <= 336 && !isNonArtVaultItem(c.item)).length >= 10;
+  const selected: typeof pool = [];
+  let freshLeft = pool.filter(c => c.fresh).length;
+  let nonArtLeft = pool.filter(c => !c.art).length;
 
-  const isFresh48hItem = (it: ScoredFeedItem): boolean => {
-    if (it.publicationDateReliable === false || isArtShowcaseItem(it) || it.format === 'meme') {
-      return false;
-    }
-    const t = new Date(it.publishedAt).getTime();
-    return !isNaN(t) && t > 0 && (nowMs - t) <= 48 * 3600 * 1000;
-  };
-
-  while (remaining.length > 0) {
+  while (pool.length > 0) {
     const pos = selected.length;
-    const recentWindow = selected.slice(Math.max(0, pos - SLIDING_WINDOW));
-    const window10 = selected.slice(Math.max(0, pos - 10));
-    const window30 = selected.slice(Math.max(0, pos - DIVERSITY_WINDOW));
-    const lastCard = pos > 0 ? selected[pos - 1] : null;
-    const secondLastCard = pos > 1 ? selected[pos - 2] : null;
-    const freshInWindow10 = window10.filter(isFresh48hItem).length;
+    const recentWindow = selected.slice(-6);
+    const window10 = selected.slice(-10);
+    const window30 = selected.slice(-30);
+    const last = selected[pos - 1];
+    const needsBreadth = pos >= 2 && window10.filter(widensMix).length < Math.round(Math.min(pos + 1, 10) * discoveryTarget);
+    const needsPractice = pos >= 2 && pos < 7 && !window10.some(c => c.practical);
+    const needsAiUpdate = pos >= 1 && pos < 6 && !window10.some(c => c.aiDevelopment);
+    const lastCard = last?.item;
+    const freshInWindow10 = window10.filter(c => c.fresh).length;
     const targetFreshIn10 = Math.ceil(Math.min(10, window10.length + 1) * 0.45);
-    const needsFreshAnchor = pos >= 1 && freshInWindow10 < targetFreshIn10 && remaining.some(isFresh48hItem);
+    const needsFreshAnchor = pos >= 1 && freshInWindow10 < targetFreshIn10 && freshLeft > 0;
 
-    // Count publishers & spaces in the last 30 cards
     const pubCounts30 = new Map<string, number>();
     const spaceCounts30 = new Map<string, number>();
-    for (const s of window30) {
-      const pk = getNormalizedPublisherKey(s);
-      pubCounts30.set(pk, (pubCounts30.get(pk) || 0) + 1);
-      const sk = getEffectiveSpaceHandle(s);
-      spaceCounts30.set(sk, (spaceCounts30.get(sk) || 0) + 1);
-    }
-
-    // Count topics in recent 6-card window & 30-card window
     const topicCounts6 = new Map<TopicTag, number>();
-    for (const s of recentWindow) {
-      topicCounts6.set(s.primaryTopic, (topicCounts6.get(s.primaryTopic) || 0) + 1);
-    }
     const topicCounts30 = new Map<TopicTag, number>();
-    let teachingCount30 = 0;
-    let challengingCount30 = 0;
-    let artCount30 = 0;
-    let memeCount30 = 0;
-    let politicsCount30 = 0;
-    let saxonyCount30 = 0;
-    let ytCount30 = 0;
-    for (const s of window30) {
-      topicCounts30.set(s.primaryTopic, (topicCounts30.get(s.primaryTopic) || 0) + 1);
-      if (s.isTeachingRelated || s.primaryTopic === 'german_didactics') teachingCount30++;
-      if (s.isChallengingPerspective) challengingCount30++;
-      if (isArtShowcaseItem(s) || getCardRhythmFormat(s) === 'visual_art') artCount30++;
-      if (s.primaryTopic === 'memes_satire' || s.format === 'meme' || s.format === 'comic' || getEffectiveSpaceHandle(s) === 'c/memes') {
-        memeCount30++;
-      }
-      if (getEffectiveSpaceHandle(s) === 'c/gesellschaft_politik') politicsCount30++;
-      if (matchesSaxonyRegion(s)) saxonyCount30++;
-      if (getEffectiveSpaceHandle(s) === 'c/youtube' || s.format === 'youtube_gem') ytCount30++;
+    for (const { item } of recentWindow) {
+      topicCounts6.set(item.primaryTopic, (topicCounts6.get(item.primaryTopic) || 0) + 1);
     }
+    for (const { item, publisher, space } of window30) {
+      pubCounts30.set(publisher, (pubCounts30.get(publisher) || 0) + 1);
+      spaceCounts30.set(space, (spaceCounts30.get(space) || 0) + 1);
+      topicCounts30.set(item.primaryTopic, (topicCounts30.get(item.primaryTopic) || 0) + 1);
+    }
+    const teachingCount30 = window30.filter(c => c.teaching).length;
+    const challengingCount30 = window30.filter(c => c.item.isChallengingPerspective).length;
+    const artCount30 = window30.filter(c => c.visual).length;
+    const memeCount30 = window30.filter(c => c.meme).length;
+    const politicsCount30 = spaceCounts30.get('c/gesellschaft_politik') ?? 0;
+    const saxonyCount30 = window30.filter(c => c.regional).length;
+    const ytCount30 = window30.filter(c => c.video).length;
+    const ardCount30 = window30.filter(c => c.ard).length;
     const aiCount30 = topicCounts30.get('ai_apple') || 0;
-    const recent6HasPolitics = recentWindow.some(x => getEffectiveSpaceHandle(x) === 'c/gesellschaft_politik');
-    const recentYtCount = recentWindow.filter(x => getEffectiveSpaceHandle(x) === 'c/youtube' || x.format === 'youtube_gem').length;
-
-    const lastRhythm = lastCard ? getCardRhythmFormat(lastCard) : null;
-    const lastPub = lastCard ? getNormalizedPublisherKey(lastCard) : null;
-    const lastSpace = lastCard ? getEffectiveSpaceHandle(lastCard) : null;
-    const secondLastPub = secondLastCard ? getNormalizedPublisherKey(secondLastCard) : null;
-    const recent3Domains = selected.slice(-3).map(s => getDomainDiversityKey(s));
-    const recent3HasAggregator = selected.slice(-3).some(s => isAggregatorItem(s));
-    const recent9HasArd = selected.slice(-9).some(s => isArdSource(s));
-    const artInTop10 = selected.slice(0, 10).filter(s => isArtShowcaseItem(s)).length;
-    const hasNonArtRemaining = guardTopArtSlots && remaining.some(r => !isArtShowcaseItem(r));
+    const recent6HasPolitics = recentWindow.some(c => c.space === 'c/gesellschaft_politik');
+    const recentYtCount = recentWindow.filter(c => c.video).length;
+    const recentCommunityCount = recentWindow.filter(c => c.community).length;
+    const recentMemeCount = recentWindow.filter(c => c.meme).length;
+    const recentArtCount = recentWindow.filter(c => c.visual).length;
+    const lastRhythm = last?.rhythm;
+    const lastPub = last?.publisher;
+    const lastSpace = last?.space;
+    const secondLastPub = selected[pos - 2]?.publisher;
+    const recent3Domains = selected.slice(-3).map(c => c.domain);
+    const recent3HasAggregator = selected.slice(-3).some(c => c.aggregator);
+    const recent9HasArd = selected.slice(-9).some(c => c.ard);
+    const artInTop10 = pos < 10 ? selected.filter(c => c.art).length : 0;
+    const hasNonArtRemaining = guardTopArtSlots && nonArtLeft > 0;
+    const targetCount = Math.max(1, Math.round((window30.length + 1) * 0.10));
 
     let bestIdx = 0;
     let bestWindowScore = -Infinity;
 
     // Evaluate top candidates in remaining pool (plus top challenging/teaching/AI/meme candidates if under target)
-    const evalLimit = Math.min(remaining.length, 120);
+    const evalLimit = pos < 7 ? pool.length : Math.min(pool.length, 120);
     const candidateIndices: number[] = [];
     for (let i = 0; i < evalLimit; i++) {
       candidateIndices.push(i);
@@ -1339,58 +1391,67 @@ export function rankBloomScrollFeed(
       let extraAi = 0;
       let extraMeme = 0;
       let extraYt = 0;
-      for (let i = evalLimit; i < remaining.length; i++) {
-        const c = remaining[i];
-        if (challengingCount30 < 2 && c.isChallengingPerspective && extraChall < 10) {
+      for (let i = evalLimit; i < pool.length; i++) {
+        const c = pool[i];
+        if (challengingCount30 < 2 && c.item.isChallengingPerspective && extraChall < 10) {
           candidateIndices.push(i);
           extraChall++;
-        } else if (teachingCount30 < 2 && (c.isTeachingRelated || c.primaryTopic === 'german_didactics') && extraTeach < 10) {
+        } else if (teachingCount30 < 2 && c.teaching && extraTeach < 10) {
           candidateIndices.push(i);
           extraTeach++;
-        } else if (aiCount30 < 3 && c.primaryTopic === 'ai_apple' && extraAi < 10) {
+        } else if (aiCount30 < 3 && c.item.primaryTopic === 'ai_apple' && extraAi < 10) {
           candidateIndices.push(i);
           extraAi++;
         } else if (
           memeCount30 < 2 &&
-          (c.primaryTopic === 'memes_satire' || c.format === 'meme' || c.format === 'comic' || getEffectiveSpaceHandle(c) === 'c/memes') &&
+          c.meme &&
           extraMeme < 4
         ) {
           candidateIndices.push(i);
           extraMeme++;
         } else if (
           ytCount30 < 3 &&
-          (getEffectiveSpaceHandle(c) === 'c/youtube' || c.format === 'youtube_gem') &&
+          c.video &&
           extraYt < 6
         ) {
           candidateIndices.push(i);
           extraYt++;
         }
-        if (extraChall >= 10 && extraTeach >= 10 && extraAi >= 10 && extraMeme >= 4 && extraYt >= 6) break;
+        if ((challengingCount30 >= 2 || extraChall >= 10) && (teachingCount30 >= 2 || extraTeach >= 10) &&
+            (aiCount30 >= 3 || extraAi >= 10) && (memeCount30 >= 2 || extraMeme >= 4) &&
+            (ytCount30 >= 3 || extraYt >= 6)) break;
       }
     }
 
     for (const i of candidateIndices) {
-      const cand = remaining[i];
-      const pubKey = getNormalizedPublisherKey(cand);
-      const domKey = getDomainDiversityKey(cand);
-      const candSpace = getEffectiveSpaceHandle(cand);
+      const row = pool[i];
+      const { item: cand, publisher: pubKey, domain: domKey, space: candSpace, rhythm: candRhythm } = row;
       const pubCountIn30 = pubCounts30.get(pubKey) || 0;
       const spaceCountIn30 = spaceCounts30.get(candSpace) || 0;
       const topicCountIn6 = topicCounts6.get(cand.primaryTopic) || 0;
       const topicCountIn30 = topicCounts30.get(cand.primaryTopic) || 0;
-      const candRhythm = getCardRhythmFormat(cand);
-      const isCandArd = isArdSource(cand);
-      const isCandAgg = isAggregatorItem(cand);
-      const isLastArd = lastCard ? isArdSource(lastCard) : false;
-
-      let utility = (cand.score || 0.7) * 4.2;
+      let utility = (cand.score ?? 0.7) * 4.2;
+      if (row.notice) utility -= 3;
+      // A substantive read should still compete with thumbnail-heavy aggregators.
+      utility += (cand.scoreBreakdown?.readingBonus ?? 0) * 6;
+      const timeFit = cand.scoreBreakdown?.readingTimeFit ?? 1;
+      if (pos < 3) utility -= (1 - timeFit) * 2;
+      if (pos === 0 && !row.aggregator && !cand.externalCommunityScore &&
+        timeFit >= 0.8 && (cand.scoreBreakdown?.readingBonus ?? 0) > 0) {
+        utility += 1.5;
+        if (cand.sourceTrustLevel === 'deep_essay' || cand.format === 'book_masterpiece') utility += 0.75;
+      }
+      if (needsAiUpdate && row.aiDevelopment) utility += 1.65 * timeFit;
+      if (needsPractice && row.practical) utility += 1.35 * timeFit;
+      if (needsBreadth && !topicCountIn6 && widensMix(row)) utility += 1.2;
+      if (cand.scoreBreakdown?.manipulativeDampener) utility -= 1.5;
 
       // 0. Main-feed choreography: strictly avoid consecutive identical space & cap aggregators + daily politics
       if (lastSpace && candSpace === lastSpace) {
         utility -= 300.0;
       }
       if (candSpace === 'c/gesellschaft_politik') {
-        if (pos < 3 && remaining.length > 6) {
+        if (pos < 3 && pool.length > 6) {
           utility -= 4.5; // Reserve Hero Slots #1-#3 for deep essays, videos & community gems
         }
         if (recent6HasPolitics) {
@@ -1400,24 +1461,18 @@ export function rankBloomScrollFeed(
           utility -= 90.0;
         }
       }
-      const hasCommunitySignal =
-        (cand.externalCommunityScore?.points ?? 0) >= 50 ||
-        (cand.communityHighlights?.length ?? 0) > 0;
+      const hasCommunitySignal = row.community;
       if (hasCommunitySignal) {
-        const recentCommunityCount = recentWindow.filter(
-          x => (x.externalCommunityScore?.points ?? 0) >= 50 || (x.communityHighlights?.length ?? 0) > 0
-        ).length;
         utility += recentCommunityCount >= 2 ? -0.9 : 0.75;
       }
-      const isCandYt = candSpace === 'c/youtube' || cand.format === 'youtube_gem';
-      if (isCandYt) {
+      if (row.video) {
         if (recentYtCount >= 1) {
           utility -= 2.0;
         } else if (ytCount30 < 4 && pos >= 2) {
           utility += 1.35;
         }
       }
-      if (isCandAgg && recent3HasAggregator) {
+      if (row.aggregator && recent3HasAggregator) {
         utility -= 220.0;
       }
       if (spaceCountIn30 === 0) {
@@ -1427,14 +1482,13 @@ export function rankBloomScrollFeed(
       }
 
       // 1. Strict ARD Cap: Max 10% (at most 1 per 10 cards), NEVER consecutive
-      if (isCandArd) {
-        if (isLastArd) {
+      if (row.ard) {
+        if (last?.ard) {
           utility -= 250.0; // Strictly never consecutive!
         }
         if (recent9HasArd) {
           utility -= 150.0; // Enforce at least 9 non-ARD cards spacing (1 in 10)
         }
-        const ardCount30 = window30.filter(c => isArdSource(c)).length;
         if (ardCount30 >= 3) {
           utility -= 180.0; // Max 3 per 30 cards (<= 10%)
         }
@@ -1453,11 +1507,7 @@ export function rankBloomScrollFeed(
       }
       if (pubCountIn30 === 0) {
         utility += 0.35; // Balanced bonus for bringing a fresh voice without overriding strong relevance
-        if (
-          isBrightWebFlagshipItem(cand) ||
-          cand.sourceTrustLevel === 'deep_essay' ||
-          cand.format === 'youtube_gem'
-        ) {
+        if (row.newVoice) {
           utility += 0.45; // Anti-bubble fresh-creator discovery boost
         }
       } else if (pubCountIn30 === 1) {
@@ -1467,13 +1517,13 @@ export function rankBloomScrollFeed(
       }
 
       // Balancing international & quality source boost (DLF, ZEIT, Spiegel, Guardian, Politico, Eurozine, etc.)
-      if (isBalancingSource(cand)) {
+      if (row.balancing) {
         utility += 0.08;
       }
 
       // Regional Saxony (Dresden / Leipzig) boost — capped at <= 3 per 30 cards and kept out of Hero #1-#3 unless substantive essay/community pick
-      if (matchesSaxonyRegion(cand)) {
-        if (pos < 3 && remaining.length > 6 && !hasCommunitySignal && cand.sourceTrustLevel !== 'deep_essay') {
+      if (row.regional) {
+        if (pos < 3 && pool.length > 6 && !hasCommunitySignal && cand.sourceTrustLevel !== 'deep_essay') {
           utility -= 4.5;
         }
         if (saxonyCount30 >= 3) {
@@ -1483,42 +1533,10 @@ export function rankBloomScrollFeed(
         }
       }
 
-      // Permanent Seen Quarantine Penalty & Pre-2016 Archive Demotion (Pillar 4)
-      const seenRecord = options?.seenRecords?.get(cand.id);
-      if (seenRecord) {
-        const firstSeenMs = new Date(seenRecord.firstSeenAt).getTime();
-        const ageSinceFirstSeenMs = Date.now() - firstSeenMs;
-        if (ageSinceFirstSeenMs > 20 * 60 * 1000) {
-          utility -= 450.0;
-        }
-      }
-      if (options?.seenItemIds?.has(cand.id)) {
-        utility -= 500.0;
-      }
-      if (isNonArtVaultItem(cand) || (!isArtShowcaseItem(cand) && cand.isStaticFallback)) {
-        const pubYear = cand.publishedAt ? new Date(cand.publishedAt).getUTCFullYear() : NaN;
-        if (cand.isStaticFallback || isNonArtVaultItem(cand) || (!isNaN(pubYear) && pubYear < 2016)) {
-          utility -= 24.0;
-        }
-      }
-
-      // Exponential freshness decay for breaking / daily news items older than 36 hours
-      const isBreakingOrDailyNews =
-        cand.format === 'sourced_update' ||
-        cand.isDailyEdition ||
-        cand.sourceTrustLevel === 'public_broadcaster' ||
-        cand.sourceDomain === 'tagesschau.de';
-
-      if (isBreakingOrDailyNews && cand.publishedAt) {
-        const pubTime = new Date(cand.publishedAt).getTime();
-        if (!isNaN(pubTime) && pubTime > 0) {
-          const ageHours = (Date.now() - pubTime) / (3600 * 1000);
-          if (ageHours > 36) {
-            const decay = Math.min(6.0, ((ageHours - 36) / 24) * 2.0);
-            utility -= decay;
-          }
-        }
-      }
+      if (row.seenBefore) utility -= 450;
+      if (row.seenThisSession) utility -= 500;
+      if (row.archive) utility -= 24;
+      utility -= row.newsDecay;
 
       // 2. Topic Transition & Anti-Dominance
       if (lastCard && cand.primaryTopic === lastCard.primaryTopic) {
@@ -1537,14 +1555,7 @@ export function rankBloomScrollFeed(
       if (cand.sourceTrustLevel === 'encyclopedia' && pubCountIn30 >= 2) {
         utility -= 2.5;
       }
-      if (cand.primaryTopic === 'memes_satire' || cand.format === 'meme' || cand.format === 'comic' || candSpace === 'c/memes') {
-        const recentMemeCount = recentWindow.filter(
-          x =>
-            x.primaryTopic === 'memes_satire' ||
-            x.format === 'meme' ||
-            x.format === 'comic' ||
-            getEffectiveSpaceHandle(x) === 'c/memes'
-        ).length;
+      if (row.meme) {
         if (recentMemeCount >= 1) utility -= 2.2;
         else if (memeCount30 >= 3) utility -= 3.2;
         else if (pos >= 3 && pos % 7 >= 5 && memeCount30 < 2) {
@@ -1553,10 +1564,7 @@ export function rankBloomScrollFeed(
           utility += 1.9;
         }
       }
-      if (candRhythm === 'visual_art' || isArtShowcaseItem(cand)) {
-        const recentArtCount = recentWindow.filter(
-          x => getCardRhythmFormat(x) === 'visual_art' || isArtShowcaseItem(x)
-        ).length;
+      if (row.visual) {
         if (guardTopArtSlots && hasNonArtRemaining && pos < 3) {
           utility -= 400.0; // Never occupy Slot #1-#3 when >= 10 non-art fresh articles are available
         } else if (guardTopArtSlots && hasNonArtRemaining && pos < 10 && artInTop10 >= 1) {
@@ -1571,27 +1579,22 @@ export function rankBloomScrollFeed(
       }
 
       // 3. ~10% Teaching & ~10% Counter-Perspective Target Steering
-      const isTeach = cand.isTeachingRelated || cand.primaryTopic === 'german_didactics';
-      const isChall = cand.isChallengingPerspective;
-      const targetTeachCount = Math.max(1, Math.round((window30.length + 1) * 0.10));
-      const targetChallCount = Math.max(1, Math.round((window30.length + 1) * 0.10));
-
-      if (isTeach) {
-        if (teachingCount30 < targetTeachCount && (pos % 9 === 3 || pos % 9 === 4 || (pos >= 14 && teachingCount30 < 2))) {
+      if (row.teaching) {
+        if (teachingCount30 < targetCount && (pos % 9 === 3 || pos % 9 === 4 || (pos >= 14 && teachingCount30 < 2))) {
           utility += 2.4;
-        } else if (teachingCount30 > targetTeachCount + 1) {
+        } else if (teachingCount30 > targetCount + 1) {
           utility -= 1.1;
         }
       }
 
-      if (isChall) {
+      if (cand.isChallengingPerspective) {
         if (
           pos >= 3 &&
-          challengingCount30 < targetChallCount &&
+          challengingCount30 < targetCount &&
           (pos % 6 === 4 || pos % 6 === 5 || (pos >= 12 && challengingCount30 < 2))
         ) {
           utility += pos >= 22 && challengingCount30 < 2 ? 4.6 : 2.4;
-        } else if (challengingCount30 > targetChallCount + 2) {
+        } else if (challengingCount30 > targetCount + 2) {
           utility -= 0.75;
         }
       }
@@ -1611,25 +1614,12 @@ export function rankBloomScrollFeed(
         utility += 0.15;
       }
 
-      // 0a. 70/30 Daily Freshness Choreography (~70% < 48h fresh dispatches + ~30% high-relevance 3-14d deep essays)
-      const candReliablePub =
-        cand.publicationDateReliable !== false && cand.publishedAt
-          ? new Date(cand.publishedAt).getTime()
-          : NaN;
-      const candAgeHours = !isNaN(candReliablePub) && candReliablePub > 0
-        ? Math.max(0, (nowMs - candReliablePub) / 3600_000)
-        : Infinity;
-      const candIsFresh48h =
-        !isArtShowcaseItem(cand) &&
-        cand.format !== 'meme' &&
-        candAgeHours <= 48;
-
-      if (candIsFresh48h) {
-        utility += candAgeHours <= 24 ? 0.75 : 0.45;
+      if (row.fresh) {
+        utility += row.ageHours <= 24 ? 0.75 : 0.45;
         if (needsFreshAnchor) {
           utility += 0.85;
         }
-      } else if (!isArtShowcaseItem(cand) && cand.format !== 'meme') {
+      } else if (row.datedText) {
         if (needsFreshAnchor) {
           utility -= 0.55;
         } else if ((cand.score || 0) >= 0.78 && (cand.wordCount || 0) >= 220) {
@@ -1640,25 +1630,8 @@ export function rankBloomScrollFeed(
         }
       }
 
-      // 6. Visual Rhythm & Image Emphasis (balanced pacing without letting old thumbnails crush fresh text)
-      const candHasAuthenticImg = Boolean(
-        cand.imageUrl &&
-        cand.hasAuthenticImage !== false &&
-        !cand.imageUrl.includes('images.unsplash.com')
-      );
-      const lastHasAuthenticImg = Boolean(
-        lastCard?.imageUrl &&
-        lastCard?.hasAuthenticImage !== false &&
-        !lastCard?.imageUrl.includes('images.unsplash.com')
-      );
-      if (candHasAuthenticImg) {
-        utility += 0.65;
-        if (lastCard && !lastHasAuthenticImg) {
-          utility += 0.95;
-        }
-      } else if (lastCard && !lastHasAuthenticImg) {
-        utility -= 1.25;
-      }
+      // Break ties visually. A missing thumbnail must not suppress two good texts in a row.
+      if (row.image) utility += last && !last.image ? 0.35 : 0.15;
 
       if (utility > bestWindowScore) {
         bestWindowScore = utility;
@@ -1666,126 +1639,72 @@ export function rankBloomScrollFeed(
       }
     }
 
-    const [chosen] = remaining.splice(bestIdx, 1);
+    const [chosen] = pool.splice(bestIdx, 1);
+    if (chosen.fresh) freshLeft--;
+    if (!chosen.art) nonArtLeft--;
     selected.push(chosen);
   }
 
-  return enforceCuratedStreamDiversity(selected);
+  return enforceCuratedStreamDiversity(selected.map(c => c.item));
 }
 
 /**
  * Interleaves a genuine "Überraschungs-Impuls" (Serendipity Slot) every 5th-6th card
- * (indices 5, 11, 17, 23...) in the `for_you` stream: a high-substance (`curationScore >= 7.5`)
- * mind-expanding item outside the dominant top 2 topics of the preceding window.
+ * Uses an explicit rating or actual excerpt length and skips the two leading topics.
  */
 export function interleaveSerendipitySlot(
   items: ScoredFeedItem[],
   seenItemIds?: ReadonlySet<string>
 ): ScoredFeedItem[] {
-  if (items.length < 6) return items;
-
-  const isEligibleSerendipityCandidate = (cand: ScoredFeedItem): boolean => {
-    if (seenItemIds?.has(cand.id)) return false;
-    if (cand.isStaticFallback) return false;
-    if (isNonArtVaultItem(cand)) return false;
-    return true;
-  };
+  if (items.length < 6 || items[0]?.scoreBreakdown?.discoveryTarget === 0) return items;
 
   const result = [...items];
-
-  // Determine the two most frequent topics in the top 10 items (the user's dominant top 2 topics)
-  const topWindow = result.slice(0, Math.min(10, result.length));
-  const topicFrequency = new Map<string, number>();
-  for (const item of topWindow) {
+  const topicFrequency = new Map<TopicTag, number>();
+  for (const item of result.slice(0, 10)) {
     topicFrequency.set(item.primaryTopic, (topicFrequency.get(item.primaryTopic) ?? 0) + 1);
   }
-  const dominantTop2Topics = new Set(
-    [...topicFrequency.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 2)
-      .map(([t]) => t)
-  );
+  const dominant = new Set([...topicFrequency.entries()]
+    .sort((a, b) => b[1] - a[1]).slice(0, 2).map(([topic]) => topic));
 
-  for (let slotIdx = 5; slotIdx < result.length; slotIdx += 6) {
-    const recentSlice = result.slice(Math.max(0, slotIdx - 4), slotIdx);
-    const recentTopics = new Set(recentSlice.map(x => x.primaryTopic));
-    const currentAtSlot = result[slotIdx];
-
-    const isAlreadySerendipitous =
-      isEligibleSerendipityCandidate(currentAtSlot) &&
-      (currentAtSlot.curationScore ?? 7.8) >= 7.5 &&
-      !dominantTop2Topics.has(currentAtSlot.primaryTopic) &&
-      !recentTopics.has(currentAtSlot.primaryTopic);
-
-    if (isAlreadySerendipitous) {
-      continue;
-    }
-
-    // Look ahead for a high-quality mind-expanding unseen item outside dominantTop2Topics and recentTopics
-    const prevSpace = slotIdx > 0 ? getEffectiveSpaceHandle(result[slotIdx - 1]) : null;
-    const nextSpace = slotIdx < result.length ? getEffectiveSpaceHandle(result[slotIdx]) : null;
-    const hasOtherArtInTop10 = (excludeIdx: number): boolean =>
-      slotIdx < 10 &&
-      result.slice(0, Math.min(10, result.length)).some((x, idx) => idx !== excludeIdx && isArtShowcaseItem(x));
-    let swapCandidateIdx = -1;
-    for (let j = slotIdx + 1; j < result.length; j++) {
-      const cand = result[j];
-      if (!isEligibleSerendipityCandidate(cand)) continue;
-      if (isArtShowcaseItem(cand) && hasOtherArtInTop10(j)) continue;
-      const candSpace = getEffectiveSpaceHandle(cand);
-      if (candSpace === prevSpace || candSpace === nextSpace) continue;
-      const score = cand.curationScore ?? 7.8;
-      const isSerendipitousFormat =
-        cand.format === 'surprising_connection' ||
-        cand.format === 'art_showcase' ||
-        cand.format === 'long_invitation' ||
-        cand.isEvergreenGem === true ||
-        cand.isChallengingPerspective === true;
-
-      if (
-        score >= 7.5 &&
-        !dominantTop2Topics.has(cand.primaryTopic) &&
-        !recentTopics.has(cand.primaryTopic) &&
-        (isSerendipitousFormat || score >= 8.0)
-      ) {
-        swapCandidateIdx = j;
-        break;
+  // Keep the relative order of all other cards. With no suitable new subject
+  // leave the slot alone instead of inventing a quality score for an unrated link.
+  const candidates = new Set(items.filter(item =>
+    !seenItemIds?.has(item.id) && !item.isStaticFallback && !isNonArtVaultItem(item) &&
+    !dominant.has(item.primaryTopic) &&
+    (item.scoreBreakdown?.discoveryEligible ?? ((item.curationScore ?? 0) >= 7.5))
+  ));
+  if (!candidates.size) return items;
+  const singleSource = new Set(items.map(getDomainDiversityKey)).size === 1;
+  for (let slot = 5; slot < result.length; slot += 6) {
+    const recent = result.slice(slot - 5, slot);
+    const topics = new Set(recent.map(item => item.primaryTopic));
+    const domains = new Set(recent.map(getDomainDiversityKey));
+    const prevSpace = getEffectiveSpaceHandle(result[slot - 1]);
+    const currentSpace = getEffectiveSpaceHandle(result[slot]);
+    const topArt = slot < 10 && result.slice(0, 10).some(isArtShowcaseItem);
+    for (let j = slot; j < result.length; j++) {
+      const item = result[j];
+      if (!candidates.has(item) || topics.has(item.primaryTopic) || (!singleSource && domains.has(getDomainDiversityKey(item)))) continue;
+      if (j > slot) {
+        const space = getEffectiveSpaceHandle(item);
+        if (space === prevSpace || space === currentSpace) continue;
+        if (isArtShowcaseItem(item) && topArt && j >= 10) continue;
+        if (isArdSource(item) && result.slice(Math.max(0, slot - 9), slot).some(isArdSource)) continue;
       }
-    }
-
-    // Fallback 1: any eligible unseen item with score >= 7.5 not in recentTopics avoiding space collision
-    if (swapCandidateIdx === -1) {
-      for (let j = slotIdx + 1; j < result.length; j++) {
-        const cand = result[j];
-        if (!isEligibleSerendipityCandidate(cand)) continue;
-        if (isArtShowcaseItem(cand) && hasOtherArtInTop10(j)) continue;
-        const candSpace = getEffectiveSpaceHandle(cand);
-        if (candSpace === prevSpace || candSpace === nextSpace) continue;
-        const score = cand.curationScore ?? 7.8;
-        if (score >= 7.5 && !recentTopics.has(cand.primaryTopic)) {
-          swapCandidateIdx = j;
-          break;
+      const reason = singleSource
+        ? 'Perspektivwechsel · Ein anderes Thema aus derselben Quelle.'
+        : 'Perspektivwechsel · Ein anderes Thema aus einer anderen Quelle.';
+      const marked = {
+        ...item,
+        scoreBreakdown: {
+          ...item.scoreBreakdown,
+          discoveryReason: reason,
+          whyFactors: [reason, ...(item.scoreBreakdown?.whyFactors ?? [])]
         }
-      }
-    }
-
-    // Fallback 2: if no space-distinct candidate exists, still place eligible serendipity outside dominantTop2/recentTopics
-    if (swapCandidateIdx === -1) {
-      for (let j = slotIdx + 1; j < result.length; j++) {
-        const cand = result[j];
-        if (!isEligibleSerendipityCandidate(cand)) continue;
-        if (isArtShowcaseItem(cand) && hasOtherArtInTop10(j)) continue;
-        const score = cand.curationScore ?? 7.8;
-        if (score >= 7.5 && !dominantTop2Topics.has(cand.primaryTopic) && !recentTopics.has(cand.primaryTopic)) {
-          swapCandidateIdx = j;
-          break;
-        }
-      }
-    }
-
-    if (swapCandidateIdx !== -1) {
-      const [serendipityItem] = result.splice(swapCandidateIdx, 1);
-      result.splice(slotIdx, 0, serendipityItem);
+      };
+      result.splice(j, 1);
+      result.splice(slot, 0, marked);
+      break;
     }
   }
 
@@ -3030,6 +2949,7 @@ export function applyVoteFeedbackToProfile(
   const keywords = extractConceptKeywords(item);
 
   const mem = {
+    lastFeedbackDecayAt: profile.feedbackMemory?.lastFeedbackDecayAt,
     boostedTopics: { ...(profile.feedbackMemory?.boostedTopics || {}) },
     penalizedTopics: { ...(profile.feedbackMemory?.penalizedTopics || {}) },
     boostedAuthors: { ...(profile.feedbackMemory?.boostedAuthors || {}) },
@@ -3134,7 +3054,10 @@ export function computeUpvoteSimilarityBoost(
   let boost = 0;
   let penalty = 0;
 
-  if (domain && mutedSources.some(m => domain.includes(m.toLowerCase()))) {
+  if (domain && mutedSources.some(source => {
+    const key = source.toLowerCase().trim().replace(/^www\./, '');
+    return key && (domain === key || domain.endsWith('.' + key));
+  })) {
     penalty += 0.42;
   }
 
@@ -3142,7 +3065,6 @@ export function computeUpvoteSimilarityBoost(
     return -penalty;
   }
 
-  const itemKeywords = extractConceptKeywords(item);
   const fullSearchText = `${item.title || ''} ${item.subtitle || ''} ${item.keyInsight || ''} ${item.feedText || ''}`.toLowerCase();
 
   let matchedBoostKeywords = 0;
@@ -3151,7 +3073,7 @@ export function computeUpvoteSimilarityBoost(
     for (const [kw, count] of Object.entries(memory.boostedKeywords)) {
       if ((count || 0) <= 0) continue;
       const kwNorm = kw.toLowerCase();
-      if (itemKeywords.includes(kwNorm) || fullSearchText.includes(kwNorm)) {
+      if (kwNorm && fullSearchText.includes(kwNorm)) {
         matchedBoostKeywords += 1;
         matchedBoostWeight += Math.min(4, count || 1);
       }
@@ -3164,7 +3086,7 @@ export function computeUpvoteSimilarityBoost(
     for (const [kw, count] of Object.entries(memory.penalizedKeywords)) {
       if ((count || 0) <= 0) continue;
       const kwNorm = kw.toLowerCase();
-      if (itemKeywords.includes(kwNorm) || fullSearchText.includes(kwNorm)) {
+      if (kwNorm && fullSearchText.includes(kwNorm)) {
         matchedPenaltyKeywords += 1;
         matchedPenaltyWeight += Math.min(4, count || 1);
       }
@@ -3211,14 +3133,22 @@ export interface FeedCardMemoComparableProps {
     id: string;
     upvotesCount?: number;
     feedText?: string;
+    body?: string;
+    articleBody?: string;
+    title?: string;
+    subtitle?: string;
+    imageUrl?: string;
+    canonicalUrl?: string;
+    scoreBreakdown?: ScoreBreakdown;
     aiAssisted?: boolean;
     cardTakeaways?: string[];
     communityHighlights?: unknown[];
   };
-  interaction?: ReadingInteraction;
+  interaction?: ReadingInteraction & { vote?: number };
   isDark?: boolean;
   palette?: string;
   enableSoundGrounding?: boolean;
+  enableWhyThis?: boolean;
   enableQuickTakeaways?: boolean;
   cardIndex?: number;
   isHero?: boolean;
@@ -3242,12 +3172,19 @@ export interface FeedCardMemoComparableProps {
 export function areFeedCardPropsEqual<T extends FeedCardMemoComparableProps>(prev: T, next: T): boolean {
   if (prev.item.id !== next.item.id) return false;
   if ((prev.item.upvotesCount ?? 0) !== (next.item.upvotesCount ?? 0)) return false;
-  if ((prev.item.feedText?.length ?? 0) !== (next.item.feedText?.length ?? 0)) return false;
+  if (prev.enableWhyThis !== next.enableWhyThis) return false;
+  if (prev.item.body !== next.item.body || prev.item.articleBody !== next.item.articleBody ||
+    prev.item.feedText !== next.item.feedText || prev.item.title !== next.item.title ||
+    prev.item.subtitle !== next.item.subtitle || prev.item.imageUrl !== next.item.imageUrl ||
+    prev.item.canonicalUrl !== next.item.canonicalUrl) return false;
+  if (next.enableWhyThis && prev.item.scoreBreakdown !== next.item.scoreBreakdown) return false;
   if (Boolean(prev.item.aiAssisted) !== Boolean(next.item.aiAssisted)) return false;
-  if ((prev.item.cardTakeaways?.length ?? 0) !== (next.item.cardTakeaways?.length ?? 0)) return false;
-  if ((prev.item.communityHighlights?.length ?? 0) !== (next.item.communityHighlights?.length ?? 0)) return false;
-  const prevVote = (prev.interaction as any)?.vote ?? prev.interaction?.voteScore ?? 0;
-  const nextVote = (next.interaction as any)?.vote ?? next.interaction?.voteScore ?? 0;
+  if (prev.item.cardTakeaways !== next.item.cardTakeaways &&
+    (prev.item.cardTakeaways?.length !== next.item.cardTakeaways?.length ||
+      prev.item.cardTakeaways?.some((text, idx) => text !== next.item.cardTakeaways?.[idx]))) return false;
+  if (prev.item.communityHighlights !== next.item.communityHighlights) return false;
+  const prevVote = prev.interaction?.vote ?? prev.interaction?.voteScore ?? 0;
+  const nextVote = next.interaction?.vote ?? next.interaction?.voteScore ?? 0;
   if (prevVote !== nextVote) return false;
   if (Boolean(prev.interaction?.saved) !== Boolean(next.interaction?.saved)) return false;
   if ((prev.interaction?.feedback ?? 'neutral') !== (next.interaction?.feedback ?? 'neutral')) return false;
@@ -3284,7 +3221,8 @@ export function computeOptimisticVoteState<T extends FeedItem>(
   prevInteractions: Record<string, ReadingInteraction>,
   items: T[],
   itemId: string,
-  direction: 'up' | 'down' | 'clear'
+  direction: 'up' | 'down' | 'clear',
+  itemSnapshot?: ReadingInteraction['itemSnapshot']
 ): {
   nextInteractions: Record<string, ReadingInteraction>;
   nextItems: T[];
@@ -3297,22 +3235,8 @@ export function computeOptimisticVoteState<T extends FeedItem>(
     furthestPositionPercent: 0,
     userNotes: []
   };
-  const prevVoteScore = prevInt.voteScore ?? 0;
-  const nextVoteScore: -1 | 0 | 1 = direction === 'up' ? 1 : direction === 'down' ? -1 : 0;
-  const deltaUpvotes = (nextVoteScore === 1 ? 1 : 0) - (prevVoteScore === 1 ? 1 : 0);
-
-  const nextFeedback =
-    direction === 'up'
-      ? 'more_like_this'
-      : direction === 'down'
-      ? 'less_like_this'
-      : prevInt.feedback;
-
-  const nextInteraction: ReadingInteraction = {
-    ...prevInt,
-    voteScore: nextVoteScore,
-    feedback: nextFeedback
-  };
+  const nextInteraction = applyArticleVote(prevInt, direction, itemSnapshot);
+  const deltaUpvotes = Number(nextInteraction.voteScore === 1) - Number(prevInt.voteScore === 1);
 
   const nextInteractions: Record<string, ReadingInteraction> = {
     ...prevInteractions,

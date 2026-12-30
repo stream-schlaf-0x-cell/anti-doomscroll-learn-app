@@ -10,8 +10,7 @@ export const WhyThisModal: React.FC = () => {
   if (!whyModalItem) return null;
 
   const breakdown = whyModalItem.scoreBreakdown;
-  const overallScorePercent = Math.round((whyModalItem.score ?? 0.8) * 100);
-  const affinityPercent = Math.round(breakdown.topicAffinity * 100);
+  const [first, ...others] = breakdown.whyFactors;
 
   return (
     <Modal
@@ -26,14 +25,7 @@ export const WhyThisModal: React.FC = () => {
           onPress={closeWhyModal}
           style={StyleSheet.absoluteFill}
         />
-        <View
-          style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]}
-          onStartShouldSetResponder={() => true}
-          // @ts-ignore - web click propagation guard
-          onClick={(e: any) => {
-            if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
-          }}
-        >
+        <View style={[styles.modalCard, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           {/* Header */}
           <View style={styles.header}>
             <View style={styles.titleRow}>
@@ -44,6 +36,8 @@ export const WhyThisModal: React.FC = () => {
             </View>
             <TouchableOpacity
               onPress={closeWhyModal}
+              accessibilityLabel="Schließen"
+              accessibilityRole="button"
               style={[styles.closeButton, { backgroundColor: colors.surfaceSecondary }]}
               hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             >
@@ -57,67 +51,24 @@ export const WhyThisModal: React.FC = () => {
               {whyModalItem.title}
             </Text>
 
-            {/* Score Pill */}
             <View style={[styles.scoreBox, { backgroundColor: colors.accentSubtle, borderColor: colors.borderSubtle }]}>
-              <Text style={[styles.scoreNumber, { color: colors.accent }]}>
-                {overallScorePercent}%
-              </Text>
-              <View style={styles.scoreTextCol}>
-                <Text style={[styles.scoreLabel, { color: colors.textPrimary }]}>
-                  Relevanz-Score für diese Ausgabe
-                </Text>
-                <Text style={[styles.scoreSubtext, { color: colors.textSecondary }]}>
-                  Deterministisch errechnet aus deinen Präferenzen
-                </Text>
-              </View>
+              <Ionicons name="compass-outline" size={20} color={colors.accent} style={styles.factorIcon} />
+              <Text style={[styles.factorTitle, { color: colors.textPrimary }]}>{first || breakdown.primaryReason}</Text>
             </View>
 
-            {/* Factors */}
             <View style={styles.factorsList}>
-              <View style={[styles.factorRow, { borderBottomColor: colors.borderSubtle }]}>
-                <Ionicons name="compass-outline" size={18} color={colors.accent} style={styles.factorIcon} />
-                <View style={styles.factorContent}>
-                  <Text style={[styles.factorTitle, { color: colors.textPrimary }]}>
-                    Themen-Affinität: {affinityPercent}%
-                  </Text>
-                  <Text style={[styles.factorDesc, { color: colors.textSecondary }]}>
-                    Basiert auf deinen Einstellungen für das Hauptthema sowie Sekundärthemen.
-                  </Text>
+              {others.map(reason => (
+                <View key={reason} style={[styles.factorRow, { borderBottomColor: colors.borderSubtle }]}>
+                  <Text style={[styles.factorDesc, { color: colors.textSecondary }]}>{reason}</Text>
                 </View>
-              </View>
-
-              <View style={[styles.factorRow, { borderBottomColor: colors.borderSubtle }]}>
-                <Ionicons name="timer-outline" size={18} color={colors.accent} style={styles.factorIcon} />
-                <View style={styles.factorContent}>
-                  <Text style={[styles.factorTitle, { color: colors.textPrimary }]}>
-                    Lesezeit-Passung ({whyModalItem.estimatedReadingMinutes} Min.)
-                  </Text>
-                  <Text style={[styles.factorDesc, { color: colors.textSecondary }]}>
-                    Passt optimal zu deinem bevorzugten Leseformat.
-                  </Text>
-                </View>
-              </View>
-
-              {breakdown.depthBonus > 0 && (
-                <View style={[styles.factorRow, { borderBottomColor: colors.borderSubtle }]}>
-                  <Ionicons name="library-outline" size={18} color={colors.accent} style={styles.factorIcon} />
-                  <View style={styles.factorContent}>
-                    <Text style={[styles.factorTitle, { color: colors.textPrimary }]}>
-                      Intellektueller Tiefgang-Bonus (+15%)
-                    </Text>
-                    <Text style={[styles.factorDesc, { color: colors.textSecondary }]}>
-                      Philosophische Gegenüberstellungen und Deep Dives werden gezielt gefördert.
-                    </Text>
-                  </View>
-                </View>
-              )}
+              ))}
             </View>
 
             {/* Philosophy Notice */}
             <View style={[styles.noticeBox, { backgroundColor: colors.surfaceSecondary }]}>
               <Ionicons name="shield-checkmark-outline" size={16} color={colors.accent} style={{ marginRight: 8, marginTop: 1 }} />
               <Text style={[styles.noticeText, { color: colors.textSecondary }]}>
-                Atem verwendet keine verdeckten Verhaltens-Tracker oder Klickoptimierungs-Algorithmen. Du steuerst deine Gewichtungen jederzeit transparent in den Einstellungen.
+                Atmen berücksichtigt auch, was du liest, überspringst und bewertest. Damit verschiedene Stimmen vorkommen, wechseln sich Themen und Quellen ab.
               </Text>
             </View>
           </ScrollView>
@@ -134,7 +85,7 @@ export const WhyThisModal: React.FC = () => {
           >
             <Ionicons name="sparkles" size={15} color={colors.accent} style={{ marginRight: 6 }} />
             <Text style={[styles.mirrorButtonText, { color: colors.textPrimary }]}>
-              🪞 Dein Algorithmus-Spiegel öffnen
+              Algorithmus-Spiegel öffnen
             </Text>
           </TouchableOpacity>
 
@@ -209,22 +160,6 @@ const styles = StyleSheet.create({
     borderWidth: 0.5,
     marginBottom: spacing.lg
   },
-  scoreNumber: {
-    fontSize: 28,
-    fontWeight: '800',
-    marginRight: spacing.md
-  },
-  scoreTextCol: {
-    flex: 1
-  },
-  scoreLabel: {
-    fontSize: typography.sizes.bodySmall,
-    fontWeight: '600'
-  },
-  scoreSubtext: {
-    fontSize: typography.sizes.micro,
-    marginTop: 2
-  },
   factorsList: {
     marginBottom: spacing.md
   },
@@ -237,17 +172,16 @@ const styles = StyleSheet.create({
     marginRight: spacing.md,
     marginTop: 2
   },
-  factorContent: {
-    flex: 1
-  },
   factorTitle: {
+    flex: 1,
     fontSize: typography.sizes.bodySmall,
+    lineHeight: 21,
     fontWeight: '600'
   },
   factorDesc: {
-    fontSize: typography.sizes.micro,
-    marginTop: 2,
-    lineHeight: 16
+    flex: 1,
+    fontSize: typography.sizes.bodySmall,
+    lineHeight: 20
   },
   noticeBox: {
     flexDirection: 'row',

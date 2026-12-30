@@ -20,6 +20,7 @@ import {
 import {
   ScoredFeedItem,
   determineCurrentEditionType,
+  computeOptimisticVoteState,
   extractConceptKeywords,
   applyVoteFeedbackToProfile
 } from '../domain/ranking';
@@ -177,73 +178,7 @@ export function buildItemSnapshot(item: FeedItem): NonNullable<ReadingInteractio
   };
 }
 
-/**
- * Pure, synchronous 0ms state updater for optimistic voting.
- * Updates interaction state immediately and adjusts upvotesCount in-place without reordering items.
- */
-export function computeOptimisticVoteState<T extends FeedItem>(
-  prevInteractions: Record<string, ReadingInteraction>,
-  items: T[],
-  itemId: string,
-  direction: 'up' | 'down' | 'clear',
-  itemSnapshot?: ReadingInteraction['itemSnapshot']
-): {
-  nextInteractions: Record<string, ReadingInteraction>;
-  nextItems: T[];
-  deltaUpvotes: number;
-} {
-  const prevInt: ReadingInteraction = prevInteractions[itemId] ?? {
-    itemId,
-    saved: false,
-    progressPercent: 0,
-    furthestPositionPercent: 0,
-    userNotes: [],
-    voteScore: 0
-  };
-  const prevVoteScore = prevInt.voteScore ?? 0;
-  const nextVoteScore: -1 | 0 | 1 = direction === 'up' ? 1 : direction === 'down' ? -1 : 0;
-  const deltaUpvotes = (nextVoteScore === 1 ? 1 : 0) - (prevVoteScore === 1 ? 1 : 0);
-
-  const nextFeedback =
-    direction === 'up'
-      ? 'more_like_this'
-      : direction === 'down'
-      ? 'less_like_this'
-      : prevInt.feedback;
-
-  const nextInteraction: ReadingInteraction = {
-    ...prevInt,
-    voteScore: nextVoteScore,
-    feedback: nextFeedback,
-    upvotedAt: direction === 'up' ? (prevInt.upvotedAt ?? new Date().toISOString()) : undefined,
-    itemSnapshot: itemSnapshot ?? prevInt.itemSnapshot
-  };
-
-  const nextInteractions: Record<string, ReadingInteraction> = {
-    ...prevInteractions,
-    [itemId]: nextInteraction
-  };
-
-  if (deltaUpvotes === 0) {
-    return { nextInteractions, nextItems: items, deltaUpvotes: 0 };
-  }
-
-  let changed = false;
-  const nextItems = items.map(item => {
-    if (item.id !== itemId) return item;
-    changed = true;
-    return {
-      ...item,
-      upvotesCount: Math.max(0, (item.upvotesCount ?? 0) + deltaUpvotes)
-    };
-  });
-
-  return {
-    nextInteractions,
-    nextItems: changed ? nextItems : items,
-    deltaUpvotes
-  };
-}
+export { computeOptimisticVoteState };
 
 export { harvestRabbitHoleForItem } from '../synthesis/rabbitHoleService';
 
@@ -392,6 +327,7 @@ interface AppContextValue {
 const DISMISSED_ITEMS_STORAGE_KEY = '@atem:dismissed_items:v1';
 
 export interface AppActionsContextValue {
+  openWhyModal: (item: ScoredFeedItem) => void;
   openArticle: (id: string, fallbackItem?: FeedItem) => Promise<void>;
   toggleSaveItem: (id: string) => Promise<void>;
   voteItem: (id: string, direction: 'up' | 'down' | 'clear') => Promise<void>;
@@ -1770,24 +1706,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const timer = setTimeout(async () => {
         try {
           const item = foundItem ?? (await resolveFeedItemById(id));
-          if (item && (direction === 'up' || direction === 'down')) {
+          // A fast second tap can cancel the vote before background learning starts.
+          if (item && direction !== 'clear' &&
+              latestInteractionsRef.current[id]?.voteScore === (direction === 'up' ? 1 : -1)) {
             const isUp = direction === 'up';
             const eventType = isUp ? 'upvote' : 'downvote';
-            const votedPreview = applyVoteFeedbackToProfile(latestProfileRef.current, item, direction);
-            const res = await RecursiveLearningEngine.recordInteractionEvent(votedPreview, item, eventType);
-
-            const committed = await userProfileRepository.updateProfile(curr => {
-              const voted = applyVoteFeedbackToProfile(curr, item, direction);
-              return res.event
-                ? { ...voted, derivedWeights: res.updatedProfile.derivedWeights }
-                : voted;
-            });
-
-            latestProfileRef.current = committed;
-            setProfile(committed);
-
-            if (isUp) {
-              void harvestRabbitHoleForItem(item).catch(() => {});
+            const res = await RecursiveLearningEngine.recordInteractionEvent(latestProfileRef.current, item, eventType);
+            if (res.event) {
+              const committed = await userProfileRepository.updateProfile(curr => {
+                const voted = applyVoteFeedbackToProfile(curr, item, direction);
+                return {
+                  ...voted,
+                  derivedWeights: {
+                    ...voted.derivedWeights,
+                    [item.primaryTopic]: res.updatedProfile.derivedWeights?.[item.primaryTopic] ?? voted.derivedWeights?.[item.primaryTopic]
+                  }
+                };
+              });
+              latestProfileRef.current = committed;
+              setProfile(committed);
+              if (isUp) void harvestRabbitHoleForItem(item).catch(() => {});
             }
           }
           scheduleCloudSyncPushRef.current();
@@ -2613,13 +2551,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const actionsContextValue = useMemo<AppActionsContextValue>(
     () => ({
+      openWhyModal,
       openArticle,
       toggleSaveItem,
       voteItem,
       dismissItem,
       scheduleCloudSyncPush
     }),
-    [openArticle, toggleSaveItem, voteItem, dismissItem, scheduleCloudSyncPush]
+    [openWhyModal, openArticle, toggleSaveItem, voteItem, dismissItem, scheduleCloudSyncPush]
   );
 
   return (

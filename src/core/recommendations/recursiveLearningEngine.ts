@@ -341,6 +341,9 @@ export class RecursiveLearningEngine {
         this.cachedState = loaded;
       }
       if (this.cachedState) {
+        this.cachedState.domainAttentionStats = pruneAttentionStatMap(this.cachedState.domainAttentionStats ?? {});
+        this.cachedState.creatorAttentionStats = pruneAttentionStatMap(this.cachedState.creatorAttentionStats ?? {});
+        this.cachedState.conceptAttentionStats = pruneAttentionStatMap(this.cachedState.conceptAttentionStats ?? {});
         await appStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.cachedState));
       }
     } catch {
@@ -486,46 +489,21 @@ export class RecursiveLearningEngine {
     if (this.dwellRecordedIds.has(item.id)) return;
     this.dwellRecordedIds.add(item.id);
 
+    // A deep link may never have had a feed impression. Both calls deduplicate
+    // by item ID, so opening and dwelling still count as one engaged view.
+    this.recordPassiveImpressions([item]);
     this.recordAttentionEngagement(item);
-
     const state = this.ensureCachedState();
-    const nowIso = new Date().toISOString();
-
-    const creatorKey = extractNormalizedCreatorKey(
-      item as Pick<FeedItem, 'sourceBroadcasterName' | 'sourceReferences' | 'youtubeMeta'>
-    );
-    if (creatorKey) {
-      const prevC = state.creatorAttentionStats![creatorKey];
-      state.creatorAttentionStats![creatorKey] = {
-        seen: Math.max(prevC?.seen ?? 1, (prevC?.engaged ?? 0) + 1),
-        engaged: (prevC?.engaged ?? 0) + 1,
-        updatedAt: nowIso
-      };
-      const curTrust = state.domainTrustScores[creatorKey] ?? 1.0;
-      state.domainTrustScores[creatorKey] = Math.min(1.85, Math.round((curTrust + 0.08) * 1000) / 1000);
-    }
-
+    const creator = extractNormalizedCreatorKey(item as Pick<FeedItem, 'sourceBroadcasterName' | 'sourceReferences' | 'youtubeMeta'>);
     const domain = extractNormalizedDomain(item as Pick<FeedItem, 'sourceDomain' | 'canonicalUrl' | 'sourceReferences'>);
-    if (domain) {
-      const curDomTrust = state.domainTrustScores[domain] ?? 1.0;
-      state.domainTrustScores[domain] = Math.min(1.85, Math.round((curDomTrust + 0.06) * 1000) / 1000);
+    for (const key of new Set([creator, domain])) {
+      if (!key) continue;
+      const current = state.domainTrustScores[key] ?? 1;
+      if (current <= 0.15) continue;
+      const delta = key === creator ? 0.08 : 0.06;
+      state.domainTrustScores[key] = Math.min(1.85, Math.round((current + delta) * 1000) / 1000);
     }
-
-    if (item.title) {
-      const keywords = extractConceptKeywords(
-        item as Pick<FeedItem, 'title' | 'subtitle' | 'keyInsight' | 'feedText'>
-      ).slice(0, 3);
-      for (const kw of keywords) {
-        const prevK = state.conceptAttentionStats![kw];
-        state.conceptAttentionStats![kw] = {
-          seen: Math.max(prevK?.seen ?? 1, (prevK?.engaged ?? 0) + 1),
-          engaged: (prevK?.engaged ?? 0) + 1,
-          updatedAt: nowIso
-        };
-      }
-    }
-
-    state.lastTunedAt = nowIso;
+    state.lastTunedAt = new Date().toISOString();
     this.scheduleAttentionSave();
   }
 
@@ -606,8 +584,8 @@ export class RecursiveLearningEngine {
     return 0;
   }
 
-  public static getCachedDomainTrustScores(): Record<string, number> {
-    return this.cachedState?.domainTrustScores ?? { ...DEFAULT_DOMAIN_TRUST_SCORES };
+  public static getCachedDomainTrustScores(): Readonly<Record<string, number>> {
+    return this.cachedState?.domainTrustScores ?? DEFAULT_DOMAIN_TRUST_SCORES;
   }
 
   public static async resetState(): Promise<void> {
@@ -643,11 +621,15 @@ export class RecursiveLearningEngine {
    * Retrieves the current telemetry and learning state.
    */
   public static async getEngineState(): Promise<LearningEngineState> {
+    // Don't overwrite the two seconds of unsaved attention statistics when
+    // another action (e.g. a vote) reads and writes this same storage record.
+    if (this.hasHydratedFromStorage && this.cachedState && this.attentionSaveTimer) return this.cachedState;
     try {
       const raw = await appStorage.getItem(this.STORAGE_KEY);
       if (!raw) {
         const defaults = this.createDefaultState();
         this.cachedState = defaults;
+        this.hasHydratedFromStorage = true;
         return defaults;
       }
       const parsed = JSON.parse(raw) as Partial<LearningEngineState>;
@@ -811,6 +793,7 @@ export class RecursiveLearningEngine {
     }
     for (const key of trustKeys) {
       const currentTrust = state.domainTrustScores[key] ?? 1.0;
+      if (currentTrust <= 0.15) continue;
       const effectiveFloor = trustDelta < 0 ? Math.min(currentTrust, trustFloor) : trustFloor;
       const effectiveCap = trustDelta > 0 ? Math.max(currentTrust, trustCap) : trustCap;
       const updatedTrust = Math.max(

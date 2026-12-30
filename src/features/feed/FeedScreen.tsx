@@ -9,6 +9,7 @@ import {
   TouchableOpacity,
   NativeSyntheticEvent,
   NativeScrollEvent,
+  type ViewToken,
   useWindowDimensions,
   ActivityIndicator,
   Platform,
@@ -262,6 +263,8 @@ type FeedFlatListRow =
 
 export const FeedScreen: React.FC = () => {
   const {
+    activeTab,
+    selectedArticle,
     dailyEdition,
     discoveryItems,
     openWebItems,
@@ -303,6 +306,7 @@ export const FeedScreen: React.FC = () => {
   const isDesktop = width >= 960;
   const feedCardWidth = isDesktop ? Math.min(width - 340, 740) : Math.min(width - 24, 740);
   const soundGroundingEnabled = isFeatureEnabled(profile, 'sound_grounding');
+  const whyThisEnabled = isFeatureEnabled(profile, 'why_this_transparency');
   const quickTakeawaysEnabled = isFeatureEnabled(profile, 'card_quick_takeaways');
   const geminiScoutEnabled = isFeatureEnabled(profile, 'gemini_scout');
   const [isRunningScoutOnDemand, setIsRunningScoutOnDemand] = useState<boolean>(false);
@@ -1069,10 +1073,10 @@ export const FeedScreen: React.FC = () => {
         activeFeedOption !== 'classics' &&
         activeFeedOption !== 'history'
       ) {
+        const visible = cardLayoutsRef.current;
         const visibleTopIds = currentFeedItemsRef.current
-          .slice(0, 6)
-          .map(item => item.id)
-          .filter(Boolean);
+          .filter((item, index) => visible ? visible.has(item.id) : index === 0)
+          .map(item => item.id);
         if (visibleTopIds.length > 0) {
           for (const id of visibleTopIds) {
             recordedViewportIdsRef.current.add(id);
@@ -1278,77 +1282,44 @@ export const FeedScreen: React.FC = () => {
 
   // Keep latest interactions in a ref so upvoting/saving NEVER triggers full feed re-filtering or re-ranking
   const interactionsRef = React.useRef(interactions);
-  const interactionsVersionRef = React.useRef<number>(0);
-  if (interactionsRef.current !== interactions) {
-    interactionsRef.current = interactions;
-    interactionsVersionRef.current += 1;
-  }
+  interactionsRef.current = interactions;
 
-  // Memoized scoreFeedItem cache keyed by (itemRef, profileRef, interactionsVersion / itemInteractionRef)
-  // Reuses already-scored ScoredFeedItem instances across sortMode & channel switches and partial pool updates
-  const scoredItemCacheRef = React.useRef<{
-    profileRef: UserProfile | null;
-    interactionsVersion: number;
-    byId: Map<string, {
-      itemRef: FeedItem;
-      interactionRef: ReadingInteraction | undefined;
-      scored: ScoredFeedItem;
-    }>;
-  }>({
-    profileRef: null,
-    interactionsVersion: -1,
-    byId: new Map()
-  });
+  // Immutable item references distinguish corrections of identical length.
+  // Weak keys release expired articles without waiting for the screen to unmount.
+  const scoredItemCacheRef = React.useRef(new WeakMap<FeedItem, {
+    profile: UserProfile;
+    interaction: ReadingInteraction | undefined;
+    scored: ScoredFeedItem;
+  }>());
 
   const getCachedScoredItem = useCallback((item: FeedItem, targetProfile: UserProfile): ScoredFeedItem => {
     const cache = scoredItemCacheRef.current;
-    const currentInteractions = interactionsRef.current;
-    const currentItemInteraction = currentInteractions[item.id];
-    if (cache.profileRef !== targetProfile) {
-      cache.profileRef = targetProfile;
-      cache.interactionsVersion = interactionsVersionRef.current;
-      cache.byId.clear();
-    }
-    const existing = cache.byId.get(item.id);
-    if (
-      existing &&
-      existing.itemRef === item &&
-      existing.interactionRef === currentItemInteraction
-    ) {
-      return existing.scored;
-    }
-    const scored = scoreFeedItem(item, targetProfile, currentInteractions);
-    cache.interactionsVersion = interactionsVersionRef.current;
-    cache.byId.set(item.id, {
-      itemRef: item,
-      interactionRef: currentItemInteraction,
-      scored
-    });
+    const interaction = interactionsRef.current[item.id];
+    const existing = cache.get(item);
+    if (existing?.profile === targetProfile && existing.interaction === interaction) return existing.scored;
+    const scored = scoreFeedItem(item, targetProfile, interactionsRef.current);
+    cache.set(item, { profile: targetProfile, interaction, scored });
     return scored;
   }, []);
 
-  // Persistent O(1) cache of sanitized feed items keyed by ID + content/tier signature
-  const sanitizedItemCacheRef = React.useRef<Map<string, {
-    signature: string;
+  const sanitizedItemCacheRef = React.useRef(new WeakMap<FeedItem, {
     item: FeedItem;
     strictStandardOk: boolean;
     bodyContractOk: boolean;
     resolvedSpace: string | null;
-  }>>(new Map());
+  }>());
 
   const getCachedSanitizedEntry = useCallback((rawItem: FeedItem) => {
-    const signature = `${rawItem.title}:${rawItem.subtitle ?? ''}:${rawItem.imageUrl ?? ''}:${rawItem.space ?? ''}:${rawItem.feedText?.length ?? 0}:${rawItem.body?.length ?? 0}:${rawItem.aiAssisted ? 1 : 0}:${rawItem.enrichmentTier || ''}:${rawItem.didacticTransfer?.length ?? 0}`;
-    const existing = sanitizedItemCacheRef.current.get(rawItem.id);
-    if (existing && existing.signature === signature) return existing;
+    const existing = sanitizedItemCacheRef.current.get(rawItem);
+    if (existing) return existing;
     const cleaned = sanitizeCuratedFeedItem(rawItem);
     const entry = {
-      signature,
       item: cleaned,
       strictStandardOk: satisfiesDefaultCuratedStandard(cleaned),
       bodyContractOk: satisfiesCuratedBodyContract(cleaned),
       resolvedSpace: resolveItemSpaceHandle(cleaned)
     };
-    sanitizedItemCacheRef.current.set(rawItem.id, entry);
+    sanitizedItemCacheRef.current.set(rawItem, entry);
     return entry;
   }, []);
 
@@ -1822,33 +1793,27 @@ export const FeedScreen: React.FC = () => {
     const base = [...renderedInfiniteFreshItems, ...renderedInfiniteEvergreenItems];
     return prependRevealedItems(base, scoredRevealedItems);
   }, [renderedInfiniteFreshItems, renderedInfiniteEvergreenItems, scoredRevealedItems]);
-  const renderedInfiniteItemsRef = React.useRef<ScoredFeedItem[]>(renderedInfiniteItems);
-  renderedInfiniteItemsRef.current = renderedInfiniteItems;
-
-  // Active items array depending on selected feed option
   const currentFeedItems = useMemo((): ScoredFeedItem[] => {
-    if (curatedSelection && curatedSelection.items.length > 0) {
-      return curatedSelection.items
-        .filter(item => !dismissedSet.has(item.id))
-        .map(item => getCachedScoredItem(item, rankingProfile));
-    }
     if (activeFeedOption === 'live_news') return scoredLiveItems;
     if (activeFeedOption === 'classics') return scoredClassicsItems;
     if (activeFeedOption === 'history') {
       return historyItems.map(h => getCachedScoredItem(h.item, rankingProfile));
     }
+    if (activeHivemindTrack) return activeHivemindTrack.items.map(item => getCachedScoredItem(item, rankingProfile));
+    if (curatedSelection && curatedSelection.items.length > 0) {
+      return curatedSelection.items
+        .filter(item => !dismissedSet.has(item.id))
+        .map(item => getCachedScoredItem(item, rankingProfile));
+    }
     return renderedInfiniteItems;
-  }, [curatedSelection, dismissedSet, activeFeedOption, renderedInfiniteItems, scoredLiveItems, scoredClassicsItems, historyItems, rankingProfile, getCachedScoredItem]);
+  }, [activeHivemindTrack, curatedSelection, dismissedSet, activeFeedOption, renderedInfiniteItems, scoredLiveItems, scoredClassicsItems, historyItems, rankingProfile, getCachedScoredItem]);
   currentFeedItemsRef.current = currentFeedItems;
 
   // Lightweight, ref-throttled lookahead image preloader (zero React setState on scroll)
   const lastImagePreloadAtRef = React.useRef<number>(0);
   const preloadUpcomingImagesAtScroll = useCallback((scrollY: number) => {
     if (Platform.OS !== 'web') return;
-    const sourceItems =
-      activeFeedOption === 'live_news' || activeFeedOption === 'classics' || activeFeedOption === 'history'
-        ? currentFeedItemsRef.current
-        : renderedInfiniteItemsRef.current;
+    const sourceItems = currentFeedItemsRef.current;
     if (sourceItems.length === 0) return;
     const startIdx = Math.max(0, Math.floor(scrollY / 420));
     const slice = sourceItems.slice(startIdx, startIdx + 7);
@@ -1862,13 +1827,13 @@ export const FeedScreen: React.FC = () => {
     if (urls.length > 0) {
       preloadUpcomingFeedImages(urls, 6);
     }
-  }, [activeFeedOption]);
+  }, []);
 
   React.useEffect(() => {
-    if (Platform.OS !== 'web' || renderedInfiniteItems.length === 0) return;
+    if (Platform.OS !== 'web' || currentFeedItems.length === 0) return;
     lastImagePreloadAtRef.current = Date.now();
     preloadUpcomingImagesAtScroll(scrollYRef.current);
-  }, [renderedInfiniteItems, preloadUpcomingImagesAtScroll]);
+  }, [currentFeedItems, preloadUpcomingImagesAtScroll]);
 
   // 1-Tap "🚫 Weniger davon" state & Undo handler
   const [lastDismissedItem, setLastDismissedItem] = useState<{ id: string; title: string } | null>(null);
@@ -2038,7 +2003,7 @@ export const FeedScreen: React.FC = () => {
   }, [isRunningManualPipeline, isFlourishingChannel, handleFlourishActiveChannel, recomputeFeed, activeTopic, selectedFilter, sortMode, scrollToFeedTop]);
 
   // Viewport-Accurate Chronik Tracking: only records cards that have genuinely entered the visible viewport
-  const cardLayoutsRef = React.useRef<Record<string, { y: number; height: number }>>({});
+  const cardLayoutsRef = React.useRef<Set<string> | null>(null);
   const viewportHeightRef = React.useRef<number>(820);
 
   const [curationStage, setCurationStage] = useState<string>('');
@@ -2188,39 +2153,28 @@ export const FeedScreen: React.FC = () => {
   }, []);
 
   const flushVisibleCardsToChronik = useCallback(() => {
-    if (activeFeedOption === 'history') return;
-    const vTop = Math.max(0, scrollYRef.current);
-    const measuredH =
-      viewportHeightRef.current > 0
-        ? viewportHeightRef.current
-        : Platform.OS === 'web' && typeof window !== 'undefined'
-        ? window.innerHeight
-        : 820;
-    const vBottom = vTop + Math.max(320, measuredH);
+    if (activeFeedOption === 'history' || activeTab !== 'feed' || selectedArticle ||
+        (typeof document !== 'undefined' && document.hidden)) return;
+    const visible = cardLayoutsRef.current;
+    const hasAnyMeasuredLayout = visible !== null;
     const newlyVisibleIds: string[] = [];
     const newlyVisibleItems: ScoredFeedItem[] = [];
-
-    let hasAnyMeasuredLayout = false;
-    for (const item of currentFeedItems) {
-      if (recordedViewportIdsRef.current.has(item.id)) continue;
-      const layout = cardLayoutsRef.current[item.id];
-      if (!layout) continue;
-      hasAnyMeasuredLayout = true;
-      // Card is visible if at least 45px of the card is inside the current viewport window
-      const cardTop = layout.y;
-      const cardBottom = layout.y + Math.max(layout.height, 80);
-      if (cardTop + 45 <= vBottom && cardBottom - 45 >= vTop) {
+    if (visible?.size) {
+      for (const item of currentFeedItems) {
+        if (!visible.has(item.id) || recordedViewportIdsRef.current.has(item.id)) continue;
         recordedViewportIdsRef.current.add(item.id);
         newlyVisibleIds.push(item.id);
         newlyVisibleItems.push(item);
       }
     }
 
-    // Both Web and Native omit per-card onLayout for zero-jank scrolling; estimate visible cards from scrollY & viewport height
+    // Only estimate if this renderer cannot provide actual visibility.
     if (!hasAnyMeasuredLayout && currentFeedItems.length > 0) {
+      const vTop = Math.max(0, scrollYRef.current);
+      const vBottom = vTop + Math.max(320, viewportHeightRef.current);
       const EST_CARD_HEIGHT = 380;
       const startIdx = Math.max(0, Math.floor(vTop / EST_CARD_HEIGHT));
-      const endIdx = Math.min(currentFeedItems.length - 1, Math.ceil(vBottom / EST_CARD_HEIGHT));
+      const endIdx = Math.min(currentFeedItems.length - 1, Math.floor((vBottom - 45) / EST_CARD_HEIGHT));
       for (let idx = startIdx; idx <= endIdx; idx++) {
         const item = currentFeedItems[idx];
         if (!item || recordedViewportIdsRef.current.has(item.id)) continue;
@@ -2236,7 +2190,7 @@ export const FeedScreen: React.FC = () => {
       RecursiveLearningEngine.recordPassiveImpressions(newlyVisibleItems);
       scheduleCloudSyncPush();
     }
-  }, [activeFeedOption, currentFeedItems, recordCardAppearances, scheduleCloudSyncPush]);
+  }, [activeTab, selectedArticle, activeFeedOption, currentFeedItems, recordCardAppearances, scheduleCloudSyncPush]);
 
   const flushVisibleCardsToChronikRef = React.useRef(flushVisibleCardsToChronik);
   flushVisibleCardsToChronikRef.current = flushVisibleCardsToChronik;
@@ -2258,6 +2212,45 @@ export const FeedScreen: React.FC = () => {
     chronikFlushTimerRef.current = setTimeout(runThrottledFlush, 400);
   }, []);
 
+  const nativeVisibility = React.useRef({ itemVisiblePercentThreshold: 10, minimumViewTime: 350 }).current;
+  const onViewableItemsChanged = useCallback(({ viewableItems }: { viewableItems: ViewToken<FeedFlatListRow>[] }) => {
+    const visible = new Set<string>();
+    for (const { item } of viewableItems) {
+      if (item.kind === 'card') visible.add(item.item.id);
+    }
+    cardLayoutsRef.current = visible;
+    scheduleChronikFlush();
+  }, [scheduleChronikFlush]);
+
+  // A single observer avoids per-card layout handlers and synchronous measurements
+  // on the scroll path. Reconnect only when the rendered list actually changes.
+  const visibleListKey = useMemo(() => JSON.stringify(currentFeedItems.map(item => item.id)), [currentFeedItems]);
+  React.useEffect(() => {
+    if (!isHydrated || Platform.OS !== 'web' || typeof IntersectionObserver === 'undefined') return;
+    const column = feedColumnRef.current as unknown as HTMLElement | null;
+    const root = column?.querySelector('[data-testid="feed-flatlist"]');
+    const cards = root?.querySelectorAll('[data-testid^="feed-card-"]');
+    if (!root || !cards?.length) return;
+    const visible = new Set<string>();
+    cardLayoutsRef.current = visible;
+    const observer = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const id = entry.target.getAttribute('data-testid')?.slice('feed-card-'.length);
+        if (!id) continue;
+        if (entry.isIntersecting && entry.intersectionRatio >= 0.1) visible.add(id);
+        else visible.delete(id);
+      }
+      scheduleChronikFlush();
+    }, { root, threshold: 0.1 });
+    cards.forEach(card => observer.observe(card));
+    document.addEventListener('visibilitychange', scheduleChronikFlush);
+    return () => {
+      observer.disconnect();
+      cardLayoutsRef.current = null;
+      document.removeEventListener('visibilitychange', scheduleChronikFlush);
+    };
+  }, [isHydrated, visibleListKey, activeFeedOption, scheduleChronikFlush]);
+
   React.useEffect(() => {
     if (!isHydrated || activeFeedOption === 'history' || currentFeedItems.length === 0) return;
     const timer = setTimeout(() => {
@@ -2273,11 +2266,11 @@ export const FeedScreen: React.FC = () => {
     if (!isHydrated || activeFeedOption === 'history' || activeFeedOption === 'classics' || activeFeedOption === 'live_news') {
       return;
     }
-    if (searchQuery.trim() || activeHivemindTrack) return;
+    if (searchQuery.trim() || activeHivemindTrack || curatedSelection) return;
     if (totalInfiniteAvailable > 0 && totalInfiniteAvailable < 12 && !isReplenishingRef.current) {
       void curateNextStreamBatch('scroll');
     }
-  }, [isHydrated, activeFeedOption, searchQuery, activeHivemindTrack, totalInfiniteAvailable, curateNextStreamBatch]);
+  }, [isHydrated, activeFeedOption, searchQuery, activeHivemindTrack, curatedSelection, totalInfiniteAvailable, curateNextStreamBatch]);
 
   // One-time non-blocking reservoir hydration when entering a channel with < 12 matching items (e.g. c/youtube)
   React.useEffect(() => {
@@ -2456,7 +2449,7 @@ export const FeedScreen: React.FC = () => {
       scrollBottom >= contentSize.height - 1600
     );
 
-    if (reachedThreshold) {
+    if (reachedThreshold && !curatedSelection && activeFeedOption === 'infinite') {
       const nowMs = Date.now();
       if (nowMs - lastScrollBatchAtRef.current >= 180) {
         lastScrollBatchAtRef.current = nowMs;
@@ -2473,7 +2466,7 @@ export const FeedScreen: React.FC = () => {
         });
       }
     }
-  }, [scheduleChronikFlush, preloadUpcomingImagesAtScroll, totalInfiniteAvailable, curateNextStreamBatch]);
+  }, [curatedSelection, activeFeedOption, scheduleChronikFlush, preloadUpcomingImagesAtScroll, totalInfiniteAvailable, curateNextStreamBatch]);
 
   // Interactive Pull-to-Refresh for Web (Touch Pull on iOS/iPadOS PWA only; wheel disabled to prevent macOS trackpad inertia jumps)
   React.useEffect(() => {
@@ -3204,11 +3197,11 @@ export const FeedScreen: React.FC = () => {
     }
 
     if (curatedSelection && curatedSelection.items.length > 0) {
-      return curatedSelection.items.map((rawItem, index) => ({
+      return currentFeedItems.map((item, index) => ({
         kind: 'card',
-        key: rawItem.id,
+        key: item.id,
         cardIndex: index,
-        item: getCachedScoredItem(rawItem, rankingProfile),
+        item,
         isHero: index === 0,
         isFocused: index === activeCardIndex,
         allowDismiss: true
@@ -3288,6 +3281,7 @@ export const FeedScreen: React.FC = () => {
     historyItems,
     activeHivemindTrack,
     curatedSelection,
+    currentFeedItems,
     renderedInfiniteFreshItems,
     scoredRevealedItems,
     renderedInfiniteEvergreenItems,
@@ -3408,6 +3402,7 @@ export const FeedScreen: React.FC = () => {
           palette={palette}
           enableSoundGrounding={soundGroundingEnabled}
           enableQuickTakeaways={quickTakeawaysEnabled}
+          enableWhyThis={whyThisEnabled && (uiSortMode === 'for_you' || uiSortMode === 'hot') && activeFeedOption === 'infinite' && !curatedSelection && !activeHivemindTrack}
           cardIndex={row.cardIndex}
           isHero={row.isHero}
           isEagerImage={row.cardIndex < 10}
@@ -3444,6 +3439,10 @@ export const FeedScreen: React.FC = () => {
       palette,
       soundGroundingEnabled,
       quickTakeawaysEnabled,
+      whyThisEnabled,
+      activeFeedOption,
+      curatedSelection,
+      activeHivemindTrack,
       expandedCardIds,
       getKurzCheckToggleHandler,
       handleInvestigateTopic,
@@ -4657,6 +4656,8 @@ export const FeedScreen: React.FC = () => {
               ref={flatListRef}
               testID="feed-flatlist"
               data={flatListData}
+              viewabilityConfig={nativeVisibility}
+              onViewableItemsChanged={onViewableItemsChanged}
               keyExtractor={(row) => row.key}
               renderItem={renderFlatListItem}
               contentContainerStyle={[

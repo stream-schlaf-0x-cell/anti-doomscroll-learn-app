@@ -1,3 +1,4 @@
+import { applyArticleVote } from '../domain/vote';
 import { ReadingInteraction, ReadingInteractionSchema, FeedItem, FeedItemSchema } from '../domain/types';
 import { AtemStorage, appStorage, CorruptedDataError } from './storage';
 import { generateSparringReply } from './fixtures';
@@ -20,7 +21,7 @@ export interface ILibraryRepository {
   getSavedArticles(): Promise<FeedItem[]>;
   getSavedArticle(itemId: string): Promise<FeedItem | null>;
   getSavedArticleById(itemId: string): Promise<FeedItem | null>;
-  updateProgress(itemId: string, progressPercent: number): Promise<ReadingInteraction>;
+  updateProgress(itemId: string, progressPercent: number, furthest?: number): Promise<ReadingInteraction>;
   setFeedback(itemId: string, feedback: 'more_like_this' | 'less_like_this' | 'neutral'): Promise<ReadingInteraction>;
   addNote(itemId: string, text: string, tag?: 'einwand' | 'unterricht' | 'these' | 'notiz'): Promise<ReadingInteraction>;
   voteItem(
@@ -286,13 +287,14 @@ export class LocalLibraryRepository implements ILibraryRepository {
     return this.getSavedArticle(itemId);
   }
 
-  async updateProgress(itemId: string, progressPercent: number): Promise<ReadingInteraction> {
+  async updateProgress(itemId: string, progressPercent: number, furthest = progressPercent): Promise<ReadingInteraction> {
     const clamped = Math.max(0, Math.min(100, Math.round(progressPercent)));
+    const highWaterMark = Math.max(clamped, Math.min(100, Math.round(furthest)));
     return this.mutateInteraction(itemId, current => ({
       ...current,
       progressPercent: clamped,
-      furthestPositionPercent: Math.max(current.furthestPositionPercent ?? 0, clamped),
-      completedAt: clamped >= 95 ? (current.completedAt ?? new Date().toISOString()) : current.completedAt
+      furthestPositionPercent: Math.max(current.furthestPositionPercent ?? 0, highWaterMark),
+      completedAt: highWaterMark >= 95 ? (current.completedAt ?? new Date().toISOString()) : current.completedAt
     }));
   }
 
@@ -338,14 +340,7 @@ export class LocalLibraryRepository implements ILibraryRepository {
     direction: 'up' | 'down' | 'clear',
     itemSnapshot?: ReadingInteraction['itemSnapshot']
   ): Promise<ReadingInteraction> {
-    const score = direction === 'up' ? 1 : direction === 'down' ? -1 : 0;
-    return this.mutateInteraction(itemId, current => ({
-      ...current,
-      voteScore: score,
-      feedback: direction === 'up' ? 'more_like_this' : direction === 'down' ? 'less_like_this' : current.feedback,
-      upvotedAt: direction === 'up' ? (current.upvotedAt ?? new Date().toISOString()) : undefined,
-      itemSnapshot: itemSnapshot ?? current.itemSnapshot
-    }));
+    return this.mutateInteraction(itemId, current => applyArticleVote(current, direction, itemSnapshot));
   }
 
   async clearLibrary(): Promise<void> {

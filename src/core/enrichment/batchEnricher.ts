@@ -1,3 +1,4 @@
+import { stripLemmyPrefix } from '../ingestion/lemmyText';
 import { FeedItem, TopicTag, TopicTagSchema, TOPIC_SPACE_MAP, SocraticSalonPerspectives } from '../domain/types';
 import { detectChannelArchetype, ChannelArchetype } from '../ingestion/subchannelFlourishService';
 import {
@@ -648,8 +649,25 @@ export function stripPublisherBoilerplate(raw: string, title?: string): string {
     .replace(/(?:^|\n)[^\n]{0,20}The post [^\n]{0,240}? appeared first on [^\n]*/gi, '')
     .replace(/Over \d+,\d+ teachers have already joined[\s\S]*$/i, '')
     .trim();
+  if (title && text.endsWith(title)) {
+    const prefix = text.slice(0, -title.length);
+    if (/\bread more\s*$/i.test(prefix)) text = prefix.replace(/\bread more\s*$/i, '').trim();
+  }
+  text = text.replace(/\n+#{1,4}\s*donating\s*=\s*loving\s*(…)?$/i, '$1');
   text = cleanArticleBodyFormatting(text, title);
   return text;
+}
+
+/** Older snapshots can contain a teaser and a longer local body, without
+ * an explicit articleBody. Keep the same reading copy in the reader and export. */
+export function readerTextForItem(item: FeedItem): string {
+  const full = item.articleBody?.trim();
+  const body = item.body?.trim() || '';
+  const teaser = item.feedText?.trim() || '';
+  const candidate = full && full.length > 20 ? full : body.length >= teaser.length ? body : teaser;
+  const text = item.externalCommunityScore?.platform.toLowerCase() === 'lemmy'
+    ? stripLemmyPrefix(candidate) : candidate;
+  return stripPublisherBoilerplate(text, item.title) || text;
 }
 
 /**
@@ -975,30 +993,19 @@ export function isPaywalledOrUnreadableStub(item: Partial<FeedItem> | null | und
     }
   }
 
-  const bestBody = cleanArticleBodyFormatting(articleBody || body || feedText, title);
-  const bodyWordCount = bestBody.split(/\s+/).filter(Boolean).length;
-
-  if (domain && PAYWALLED_OR_METERED_DOMAINS.test(domain) && bodyWordCount < 180) {
-    return true;
-  }
-
   const isCommunityOrEncyclopedia =
     Boolean(item.communityHighlights && item.communityHighlights.length > 0) ||
     item.sourceTrustLevel === 'community_curated' ||
     item.sourceTrustLevel === 'encyclopedia' ||
     domain.includes('wikipedia.org');
 
-  if (
-    !isCommunityOrEncyclopedia &&
-    item.sourceTrustLevel !== 'public_broadcaster' &&
-    item.evidenceTier !== 'permitted_full_text' &&
-    /^(?:live|fc)-/i.test(item.id || '') &&
-    bodyWordCount < 25
-  ) {
-    return true;
-  }
-
-  return false;
+  const metered = domain && PAYWALLED_OR_METERED_DOMAINS.test(domain);
+  const checkBrief = !isCommunityOrEncyclopedia &&
+    item.sourceTrustLevel !== 'public_broadcaster' && item.evidenceTier !== 'permitted_full_text' &&
+    /^(?:live|fc)-/i.test(item.id || '');
+  if (!metered && !checkBrief) return false;
+  const bestBody = cleanArticleBodyFormatting(articleBody || body || feedText, title);
+  return bestBody.split(/\s+/).filter(Boolean).length < (metered ? 180 : 25);
 }
 
 function isVerifiedYouTubeGemItem(item: FeedItem): boolean {
@@ -1219,9 +1226,12 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
     .trim();
   const title = cleanedTitle;
   const slopClean = (s: string) => (item.aiAssisted ? stripAiSlopPhrases(s) : s);
-  let cleanedFeedText = stripSyntheticFillerSentences(slopClean(stripPublisherBoilerplate(item.feedText || item.body || item.articleBody || '', title)));
-  let cleanedBody = stripSyntheticFillerSentences(slopClean(stripPublisherBoilerplate(item.body || cleanedFeedText, title)));
-  const cleanedArticleBody = item.articleBody ? stripSyntheticFillerSentences(stripPublisherBoilerplate(item.articleBody, title)) : undefined;
+  const cleanSource = (text: string) => stripPublisherBoilerplate(
+    item.externalCommunityScore?.platform.toLowerCase() === 'lemmy' ? stripLemmyPrefix(text) : text, title
+  );
+  let cleanedFeedText = stripSyntheticFillerSentences(slopClean(cleanSource(item.feedText || item.body || item.articleBody || '')));
+  let cleanedBody = stripSyntheticFillerSentences(slopClean(cleanSource(item.body || cleanedFeedText)));
+  const cleanedArticleBody = item.articleBody ? stripSyntheticFillerSentences(cleanSource(item.articleBody)) : undefined;
 
   const publisherName = (item.sourceReferences?.[0]?.publisher || '').trim();
   const isAggregatorItem =
@@ -1572,8 +1582,10 @@ export function sanitizeCuratedFeedItem<T extends FeedItem>(item: T): T {
   const computedWordCount = (cleanedBody || '').split(/\s+/).filter(Boolean).length;
   const computedReadingMinutes = Math.max(1, Math.ceil(computedWordCount / 200));
 
+  const sources = relatedSources(item);
   const sanitized: T = {
     ...item,
+    ...(sources ? { corroboratingSources: sources, isStoryDossier: sources.length > 0 } : {}),
     format: sanitizedFormat,
     title: cleanedTitle,
     ...(routedSpace ? { space: routedSpace } : {}),
@@ -2550,109 +2562,93 @@ Antworte AUSSCHLIESSLICH als valides JSON-Objekt:
   }
 }
 
-/**
- * Stage 2 — Newsdesk Story Clustering (WP 6)
- *
- * When multiple incoming items cover the exact same event/story (sharing >= 3 distinctive
- * title entities/nouns within 48h), bundle them into one rich Dossier Card instead of
- * cluttering the stream with near-duplicates, noting the corroborating sources ("Auch beleuchtet von: ...").
- */
+const STOPWORDS_CLUSTER = new Set([
+  'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einer', 'einem', 'einen',
+  'und', 'oder', 'aber', 'nach', 'vor', 'bei', 'mit', 'von', 'aus', 'auf', 'in', 'im',
+  'teils', 'mehr', 'neue', 'neuer', 'neues', 'aktuell', 'bericht', 'video', 'liveticker',
+  'ticker', 'hintergrund', 'news', 'tages', 'prüfen', 'prüfung', 'lassen', 'gegen', 'will',
+  'wohl', 'gibt', 'über', 'unter', 'durch', 'zum', 'zur', 'sich', 'auch', 'nicht', 'noch',
+  'that', 'this', 'take', 'look', 'your', 'year', 'back', 'more', 'live', 'free', 'first', 'best',
+  'creates', 'artist', 'nature', 'images', 'iphone', 'ipad', 'apple', 'android', 'windows', 'neuen', 'jahres',
+  'the', 'and', 'for', 'with', 'from', 'into', 'about', 'after', 'over', 'what', 'when', 'how', 'why'
+]);
+const SHORT_ENTITY_WHITELIST = new Set([
+  'afd', 'spd', 'cdu', 'csu', 'fdp', 'bsw', 'eu', 'uno', 'who', 'llm', 'gpt', 'agi', 'ard', 'zdf', 'dlf', 'ezb', 'ice', 'bpb', 'ndr', 'br24'
+]);
+const GENERIC_STEM_STOPLIST = new Set([
+  'deutsc', 'europä', 'gesell', 'wissen', 'forsch', 'kultur', 'politi', 'system', 'arbeit', 'lebens', 'mensch', 'berich', 'aktuel', 'studie', 'projek', 'entwick', 'geschich'
+]);
+
+// A word and its stem are one signal. Dates, devices, and generic headline
+// language do not in themselves identify a story.
+function storyTerms(title: string): Set<string> {
+  const terms = new Set<string>();
+  for (const word of title.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+    if (STOPWORDS_CLUSTER.has(word) || /^\d+$/.test(word)) continue;
+    if (word.length < 4 && !SHORT_ENTITY_WHITELIST.has(word)) continue;
+    const prefix = word.slice(0, 6);
+    terms.add(GENERIC_STEM_STOPLIST.has(prefix) ? word : prefix);
+  }
+  return terms;
+}
+
+const STORY_WINDOW = 72 * 3600000;
+function closeInTime(first: number, second: number): boolean {
+  return Math.abs(first - second) <= STORY_WINDOW;
+}
+
+function sharedTerms(first: Set<string>, second: Set<string>): number {
+  let matches = 0;
+  for (const term of first) {
+    if (second.has(term) && ++matches >= 2) break;
+  }
+  return matches;
+}
+
+// Recheck old cached dossiers, including those created before the stricter rules.
+// An indirect match needs a shared lead entity AND a direct supporting article.
+function relatedSources(item: FeedItem) {
+  const sources = item.corroboratingSources;
+  if (!sources?.length) return sources;
+  const lead = storyTerms(item.title);
+  const entries = sources.filter(source => !source.publishedAt ||
+      closeInTime(Date.parse(item.publishedAt), Date.parse(source.publishedAt)))
+    .map(source => {
+      const terms = storyTerms(source.title);
+      return { source, terms, count: sharedTerms(lead, terms) };
+    });
+  const direct = entries.filter(entry => entry.count >= 2);
+  return entries.filter(entry => entry.count >= 2 ||
+      (entry.count === 1 && direct.some(other => sharedTerms(entry.terms, other.terms) >= 2)))
+    .map(entry => entry.source);
+}
+
+/** Index distinctive title words once. Only compare stories sharing a term
+ * within 72 hours and merge after two independent matches. */
 export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
   if (items.length <= 1) return [...items];
-
-  const STOPWORDS_CLUSTER = new Set([
-    'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einer', 'einem', 'einen',
-    'und', 'oder', 'aber', 'nach', 'vor', 'bei', 'mit', 'von', 'aus', 'auf', 'in', 'im',
-    'teils', 'mehr', 'neue', 'neuer', 'neues', 'aktuell', 'bericht', 'video', 'liveticker',
-    'ticker', 'hintergrund', 'news', 'tages', 'prüfen', 'prüfung', 'lassen', 'gegen', 'will',
-    'wohl', 'gibt', 'über', 'unter', 'durch', 'zum', 'zur', 'sich', 'auch', 'nicht', 'noch',
-    'the', 'and', 'for', 'with', 'from', 'into', 'about', 'after', 'over', 'what', 'when', 'how', 'why'
-  ]);
-  const SHORT_ENTITY_WHITELIST = new Set([
-    'afd', 'spd', 'cdu', 'csu', 'fdp', 'bsw', 'eu', 'uno', 'who', 'llm', 'gpt', 'agi', 'ard', 'zdf', 'dlf', 'ezb', 'ice', 'bpb', 'ndr', 'br24'
-  ]);
-  const GENERIC_STEM_STOPLIST = new Set([
-    'deutsc', 'europä', 'gesell', 'wissen', 'forsch', 'kultur', 'politi', 'system', 'arbeit', 'lebens', 'mensch', 'berich', 'aktuel', 'studie', 'projek', 'entwick', 'geschich'
-  ]);
-
-  const extractDistinctiveTokens = (title: string): Set<string> => {
-    const rawTokens = (title || '')
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
-      .split(/\s+/);
-    const tokens = new Set<string>();
-    const addTokenWithStem = (tok: string) => {
-      const clean = tok.trim();
-      if (!clean || STOPWORDS_CLUSTER.has(clean)) return;
-      if (SHORT_ENTITY_WHITELIST.has(clean) || clean.length >= 4) {
-        tokens.add(clean);
-      }
-      if (clean.length >= 6) {
-        const prefix = clean.slice(0, 6);
-        if (!GENERIC_STEM_STOPLIST.has(prefix) && !STOPWORDS_CLUSTER.has(prefix)) {
-          tokens.add(`stem:${prefix}`);
-        }
-      }
-    };
-    for (const raw of rawTokens) {
-      const clean = raw.replace(/^-+|-+$/g, '').trim();
-      if (!clean) continue;
-      if (clean.includes('-')) {
-        const parts = clean.split('-').filter(Boolean);
-        for (const part of parts) {
-          addTokenWithStem(part);
-        }
-        addTokenWithStem(clean.replace(/-/g, ''));
-      } else {
-        addTokenWithStem(clean);
-      }
-    }
-    return tokens;
-  };
-
-  // Prefer fuller/non-paywalled articles first so they become the lead card of any dossier cluster
-  const ordered = [...items].sort((a, b) => {
-    const payA = isPaywalledOrUnreadableStub(a) ? 1 : 0;
-    const payB = isPaywalledOrUnreadableStub(b) ? 1 : 0;
-    if (payA !== payB) return payA - payB;
-    return (b.wordCount || 0) - (a.wordCount || 0);
-  });
-
-  const itemTokens = ordered.map(it => extractDistinctiveTokens(it.title));
-  const itemTimes = ordered.map(it => new Date(it.publishedAt).getTime());
-
-  const countSharedTokens = (i: number, j: number): number => {
-    const a = itemTokens[i];
-    const b = itemTokens[j];
-    let sharedCount = 0;
-    const countedNonStem = new Set<string>();
-    for (const tok of a) {
-      if (!tok.startsWith('stem:') && b.has(tok)) {
-        sharedCount++;
-        countedNonStem.add(tok.slice(0, 6));
-      }
-    }
-    for (const tok of a) {
-      if (tok.startsWith('stem:') && b.has(tok)) {
-        const prefix = tok.slice(5);
-        if (!countedNonStem.has(prefix)) {
-          sharedCount++;
-        }
-      }
-    }
-    return sharedCount;
-  };
-
-  // Build adjacency within 72h and cluster connected story components (max 10 items per dossier)
+  const ordered = items.map(item => ({ item, gated: Number(isPaywalledOrUnreadableStub(item)) }))
+    .sort((a, b) => a.gated - b.gated || (b.item.wordCount || 0) - (a.item.wordCount || 0))
+    .map(entry => entry.item);
+  const itemTokens = ordered.map(it => storyTerms(it.title));
+  const itemTimes = ordered.map(it => Date.parse(it.publishedAt));
   const adjacency: number[][] = ordered.map(() => []);
+  const byTerm = new Map<string, number[]>();
   for (let i = 0; i < ordered.length; i++) {
-    for (let j = i + 1; j < ordered.length; j++) {
-      const diffHours = Math.abs(itemTimes[i] - itemTimes[j]) / (3600 * 1000);
-      if (!isNaN(diffHours) && diffHours > 72) continue;
-      if (countSharedTokens(i, j) >= 2) {
-        adjacency[i].push(j);
-        adjacency[j].push(i);
+    const candidates = new Map<number, number>();
+    for (const term of itemTokens[i]) {
+      const prior = byTerm.get(term) ?? [];
+      for (const j of prior) {
+        if (!closeInTime(itemTimes[i], itemTimes[j])) continue;
+        candidates.set(j, (candidates.get(j) ?? 0) + 1);
       }
+      prior.push(i);
+      byTerm.set(term, prior);
+    }
+    for (const [j, count] of candidates) {
+      if (count < 2) continue;
+      adjacency[i].push(j);
+      adjacency[j].push(i);
     }
   }
 
@@ -2664,7 +2660,7 @@ export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
     clusteredIndices.add(i);
     const lead = { ...ordered[i] };
     const corroborating: NonNullable<FeedItem['corroboratingSources']> = [
-      ...(lead.corroboratingSources || [])
+      ...(relatedSources(lead) || [])
     ];
     const seenPublishers = new Set<string>([
       (lead.sourceReferences?.[0]?.publisher || lead.sourceDomain || '').toLowerCase(),
@@ -2676,8 +2672,7 @@ export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
     while (queue.length > 0 && clusterSize < 10) {
       const j = queue.shift()!;
       if (clusteredIndices.has(j)) continue;
-      const diffHours = Math.abs(itemTimes[i] - itemTimes[j]) / (3600 * 1000);
-      if (!isNaN(diffHours) && diffHours > 72) continue;
+      if (!closeInTime(itemTimes[i], itemTimes[j]) || !sharedTerms(itemTokens[i], itemTokens[j])) continue;
 
       clusteredIndices.add(j);
       clusterSize++;
@@ -2693,9 +2688,9 @@ export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
           publishedAt: other.publishedAt
         });
       }
-      for (const nextIdx of adjacency[j]) {
-        if (!clusteredIndices.has(nextIdx)) {
-          queue.push(nextIdx);
+      if (sharedTerms(itemTokens[i], itemTokens[j]) >= 2) {
+        for (const nextIdx of adjacency[j]) {
+          if (!clusteredIndices.has(nextIdx)) queue.push(nextIdx);
         }
       }
     }
@@ -2703,6 +2698,9 @@ export function clusterRelatedStories<T extends FeedItem>(items: T[]): T[] {
     if (corroborating.length > 0) {
       lead.isStoryDossier = true;
       lead.corroboratingSources = corroborating;
+    } else if (lead.corroboratingSources) {
+      lead.isStoryDossier = false;
+      lead.corroboratingSources = [];
     }
 
     result.push(lead as T);

@@ -26,9 +26,14 @@ export function useReadingProgressController({
   storageGenerationRef,
   onArticleCompleted
 }: UseReadingProgressControllerParams): ReadingProgressController {
-  const pendingProgressRef = useRef<{ id: string; percent: number } | null>(null);
+  const pendingProgressRef = useRef<{
+    id: string;
+    percent: number;
+    furthest: number;
+    wasEligible: boolean;
+    generation: number;
+  } | null>(null);
   const progressDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const prePendingCompletionEligibleRef = useRef<Record<string, boolean>>({});
   const completedNotifiedIdsRef = useRef<Set<string>>(new Set());
   const onArticleCompletedRef = useRef(onArticleCompleted);
   onArticleCompletedRef.current = onArticleCompleted;
@@ -39,7 +44,6 @@ export function useReadingProgressController({
       progressDebounceTimerRef.current = null;
     }
     pendingProgressRef.current = null;
-    prePendingCompletionEligibleRef.current = {};
     completedNotifiedIdsRef.current.clear();
   }, []);
 
@@ -50,49 +54,59 @@ export function useReadingProgressController({
       progressDebounceTimerRef.current = null;
     }
     const pending = pendingProgressRef.current;
-    if (pending) {
-      pendingProgressRef.current = null;
-      const prevExisting = latestInteractionsRef.current[pending.id];
-      const wasEligible =
-        Boolean(prePendingCompletionEligibleRef.current[pending.id]) ||
-        (!prevExisting?.completedAt && (prevExisting?.furthestPositionPercent ?? 0) < 95);
-      delete prePendingCompletionEligibleRef.current[pending.id];
-      try {
-        const updated = await libraryRepository.updateProgress(pending.id, pending.percent);
-        setInteractions(prev => {
-          const next = { ...prev, [pending.id]: updated };
-          latestInteractionsRef.current = next;
-          return next;
-        });
-        if (pending.percent >= 95 && wasEligible && !completedNotifiedIdsRef.current.has(pending.id)) {
-          completedNotifiedIdsRef.current.add(pending.id);
-          onArticleCompletedRef.current?.(pending.id);
-        }
-      } catch (err) {
-        console.warn('Lesefortschritt konnte nicht persistiert werden:', err);
+    pendingProgressRef.current = null;
+    if (!pending || pending.generation !== storageGenerationRef.current) return;
+    const { id, percent, furthest, wasEligible, generation } = pending;
+    try {
+      const updated = await libraryRepository.updateProgress(id, percent, furthest);
+      if (generation !== storageGenerationRef.current) return;
+      setInteractions(prev => {
+        if (generation !== storageGenerationRef.current) return prev;
+        const latest = prev[id] ?? updated;
+        const next = {
+          ...prev,
+          [id]: {
+            ...latest,
+            furthestPositionPercent: Math.max(latest.furthestPositionPercent ?? 0, updated.furthestPositionPercent ?? 0),
+            completedAt: latest.completedAt ?? updated.completedAt
+          }
+        };
+        latestInteractionsRef.current = next;
+        return next;
+      });
+      if (furthest >= 95 && wasEligible && !completedNotifiedIdsRef.current.has(id)) {
+        completedNotifiedIdsRef.current.add(id);
+        onArticleCompletedRef.current?.(id);
       }
+    } catch (err) {
+      console.warn('Lesefortschritt konnte nicht persistiert werden', err);
     }
-  }, [latestInteractionsRef, setInteractions]);
+  }, [latestInteractionsRef, setInteractions, storageGenerationRef]);
 
-  // Throttled reading progress write (bounds write rate to max 1 write / 800ms while scrolling)
   const updateReadingProgress = useCallback(
     async (id: string, percent: number) => {
-      pendingProgressRef.current = { id, percent };
-      const currentGen = storageGenerationRef.current;
-
-      const prevExisting = latestInteractionsRef.current[id];
-      if (
-        prevExisting === undefined ||
-        (!prevExisting.completedAt && (prevExisting.furthestPositionPercent ?? 0) < 95)
-      ) {
-        prePendingCompletionEligibleRef.current[id] = true;
+      if (!Number.isFinite(percent)) return;
+      const position = Math.max(0, Math.min(100, Math.round(percent)));
+      if (pendingProgressRef.current && pendingProgressRef.current.id !== id) {
+        void flushReadingProgress();
       }
+      const pending = pendingProgressRef.current;
+      const previous = latestInteractionsRef.current[id];
+      if ((pending?.percent ?? previous?.progressPercent) === position) return;
+      pendingProgressRef.current = {
+        id,
+        percent: position,
+        furthest: Math.max(pending?.furthest ?? 0, position),
+        wasEligible: pending?.wasEligible ?? (!previous?.completedAt && (previous?.furthestPositionPercent ?? 0) < 95),
+        generation: storageGenerationRef.current
+      };
 
-      // Update React state optimistically so progress bar is instant
+      // Track the actual resume point independently from the maximum reached.
       setInteractions(prev => {
         const existing = prev[id] ?? {
           itemId: id,
           saved: false,
+          userNotes: [],
           progressPercent: 0,
           furthestPositionPercent: 0
         };
@@ -100,53 +114,18 @@ export function useReadingProgressController({
           ...prev,
           [id]: {
             ...existing,
-            progressPercent: Math.max(existing.progressPercent, percent),
-            furthestPositionPercent: Math.max(existing.furthestPositionPercent ?? 0, percent)
+            progressPercent: position,
+            furthestPositionPercent: Math.max(existing.furthestPositionPercent ?? 0, position)
           }
         };
         latestInteractionsRef.current = next;
         return next;
       });
 
-      if (progressDebounceTimerRef.current) {
-        clearTimeout(progressDebounceTimerRef.current);
-      }
-
-      progressDebounceTimerRef.current = setTimeout(async () => {
-        progressDebounceTimerRef.current = null;
-        if (currentGen !== storageGenerationRef.current) return;
-        const pending = pendingProgressRef.current;
-        if (pending) {
-          pendingProgressRef.current = null;
-          const prevBeforeWrite = latestInteractionsRef.current[pending.id];
-          const wasEligible =
-            Boolean(prePendingCompletionEligibleRef.current[pending.id]) ||
-            (!prevBeforeWrite?.completedAt && (prevBeforeWrite?.furthestPositionPercent ?? 0) < 95);
-          delete prePendingCompletionEligibleRef.current[pending.id];
-          try {
-            const updated = await libraryRepository.updateProgress(pending.id, pending.percent);
-            if (currentGen === storageGenerationRef.current) {
-              setInteractions(prev => {
-                const next = { ...prev, [pending.id]: updated };
-                latestInteractionsRef.current = next;
-                return next;
-              });
-              if (
-                pending.percent >= 95 &&
-                wasEligible &&
-                !completedNotifiedIdsRef.current.has(pending.id)
-              ) {
-                completedNotifiedIdsRef.current.add(pending.id);
-                onArticleCompletedRef.current?.(pending.id);
-              }
-            }
-          } catch {
-            // Non-fatal background write
-          }
-        }
-      }, 800);
+      if (progressDebounceTimerRef.current) clearTimeout(progressDebounceTimerRef.current);
+      progressDebounceTimerRef.current = setTimeout(() => void flushReadingProgress(), 800);
     },
-    [latestInteractionsRef, setInteractions, storageGenerationRef]
+    [flushReadingProgress, latestInteractionsRef, setInteractions, storageGenerationRef]
   );
 
   useEffect(() => {

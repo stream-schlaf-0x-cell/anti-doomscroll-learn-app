@@ -1,3 +1,4 @@
+import { stripLemmyPrefix } from './lemmyText';
 import { CommunityHighlight, FeedItem, TopicTag, TOPIC_SPACE_MAP } from '../domain/types';
 import {
   classifyTopicDeterministically,
@@ -124,7 +125,7 @@ function stripHtmlClean(input: string | null | undefined): string {
     .replace(/&nbsp;/gi, ' ')
     .replace(/&#(\d+);/g, (_m, n) => {
       const code = Number.parseInt(n, 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : ' ';
+      return code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff) ? String.fromCodePoint(code) : ' ';
     })
     .replace(/[ \t]+/g, ' ')
     .replace(/\n\s*\n+/g, '\n')
@@ -398,7 +399,7 @@ export function buildLemmyBestItem(
   const points = typeof entry?.counts?.score === 'number' ? entry.counts.score : 0;
   if (!title || title.length < 12 || points < 15) return null;
 
-  const selfBody = stripHtmlClean(post.body || '');
+  const selfBody = stripLemmyPrefix(stripHtmlClean(post.body || ''));
   const hasExternal = isAllowedCommunityTargetUrl(externalUrl, title);
   if (!hasExternal && selfBody.length < 220) return null;
   if (isCrypticOrLowValueAggregatorStub({ title, canonicalUrl: externalUrl || post.ap_id })) return null;

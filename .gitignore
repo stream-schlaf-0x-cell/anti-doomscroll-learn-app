@@ -61,3 +61,6 @@ __pycache__/
 .agents/
 
 
+
+# Local recovery archives
+/atmen-backups/

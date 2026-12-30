@@ -33,6 +33,7 @@ import { harvestCommunityBestOfLane } from '../src/core/ingestion/communityBestO
 import { enrichStubItemWithFulltext, harvestWebPageContent } from '../src/core/ingestion/webContentExtractor';
 import { isRejectedLowResOrLogoUrl } from '../src/core/utils/imageQuality';
 import { enforceCuratedStreamDiversity, isSaxonyRegionalItem, isWithin14DayRelevanceWindow } from '../src/core/domain/ranking';
+import { readingSignals } from '../src/core/recommendations/readingSignals';
 import { defaultUsageLedger } from '../src/core/enrichment/ledger';
 import { DEFAULT_GEMINI_MODEL, DEFAULT_OPENROUTER_MODEL } from '../src/core/ai/atmenAiClient';
 
@@ -109,26 +110,27 @@ function isOpenMuseumArtwork(item: FeedItem): boolean {
   );
 }
 
-function scoreStartupCandidate(item: FeedItem, nowMs: number, museumBonus = false): number {
-  const flagshipBonus = isBrightWebFlagshipItem(item) ? 40 : 0;
-  const communityBonus =
-    (item.externalCommunityScore?.points ?? 0) >= 50 || (item.communityHighlights?.length ?? 0) > 0 ? 32 : 0;
-  const imageBonus = hasAuthenticNonLogoImage(item) ? 12 : 0;
-  const reliableDateBonus = item.publicationDateReliable !== false ? 6 : 0;
-  const publishedMs = Date.parse(item.publishedAt);
-  const ageDays = Number.isFinite(publishedMs) ? Math.max(0, (nowMs - publishedMs) / 86_400_000) : 14;
-  const freshnessScore = Math.max(0, 1 - ageDays / 14) * 22;
-  const openMuseumExtra = museumBonus && isOpenMuseumArtwork(item) ? 15 : 0;
-  return flagshipBonus + communityBonus + imageBonus + reliableDateBonus + freshnessScore + openMuseumExtra;
-}
-
-function compareStartupCandidates(a: FeedItem, b: FeedItem, nowMs: number, museumBonus = false): number {
-  const scoreDiff = scoreStartupCandidate(b, nowMs, museumBonus) - scoreStartupCandidate(a, nowMs, museumBonus);
-  if (Math.abs(scoreDiff) > 0.001) return scoreDiff;
-  const relA = a.publicationDateReliable !== false ? 1 : 0;
-  const relB = b.publicationDateReliable !== false ? 1 : 0;
-  if (relA !== relB) return relB - relA;
-  return (Date.parse(b.publishedAt) || 0) - (Date.parse(a.publishedAt) || 0);
+/** Sort once, then take stable subsequences for the different channel quotas. */
+function rankEditorialCandidates(pool: FeedItem[], nowMs: number): FeedItem[] {
+  return pool.filter(item => !isDoomscrollOrOffTopicNoise(item)).map(item => {
+    const published = Date.parse(item.publishedAt) || 0;
+    const reliable = Number(item.publicationDateReliable !== false && published > 0);
+    const ageDays = reliable ? Math.max(0, (nowMs - published) / 86_400_000) : 14;
+    const community = (item.externalCommunityScore?.points ?? 0) >= 50 || Boolean(item.communityHighlights?.length);
+    const gallery = item.space === 'c/kunst_galerie';
+    const { substantial, notice, topics, aiDevelopment, practice } = readingSignals(item);
+    const score =
+      (isBrightWebFlagshipItem(item) ? 40 : 0) +
+      (community ? 32 : 0) +
+      (hasAuthenticNonLogoImage(item) ? (gallery ? 12 : 4) : 0) +
+      (gallery && isOpenMuseumArtwork(item) ? 15 : 0) +
+      (substantial ? 12 + Math.min(topics.length, 2) * 4 : 0) +
+      (aiDevelopment && ageDays <= 3 ? 15 : 0) + (practice ? 8 : 0) -
+      (notice ? 35 : 0) +
+      reliable * 6 + Math.max(0, 1 - ageDays / 14) * 22;
+    return { item, score, reliable, published };
+  }).sort((a, b) => b.score - a.score || b.reliable - a.reliable || b.published - a.published)
+    .map(entry => entry.item);
 }
 
 function selectWithPublisherCap(sortedItems: FeedItem[], limit: number, maxPerPublisher = 2): FeedItem[] {
@@ -146,13 +148,12 @@ function selectWithPublisherCap(sortedItems: FeedItem[], limit: number, maxPerPu
 }
 
 export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap = STARTUP_SNAPSHOT_CAP): FeedItem[] {
-  const cleanPool = pool.filter(i => !isDoomscrollOrOffTopicNoise(i));
+  const cleanPool = rankEditorialCandidates(pool, nowMs);
 
   const galleryCap = Math.min(22, Math.max(1, Math.floor(cap * 0.18)));
   const gallerySourcePool = cleanPool
-    .filter(i => i.space === 'c/kunst_galerie')
-    .sort((a, b) => compareStartupCandidates(a, b, nowMs, true));
-  const galleryKeep = interleaveByPublisherAndSpace(selectWithPublisherCap(gallerySourcePool, galleryCap, 2));
+    .filter(i => i.space === 'c/kunst_galerie');
+  const galleryKeep = interleaveByPublisher(selectWithPublisherCap(gallerySourcePool, galleryCap, 2));
 
   const editorialCandidates = cleanPool.filter(
     i => i.space !== 'c/kunst_galerie' && isWithin14DayRelevanceWindow(i, nowMs)
@@ -172,11 +173,9 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
 
   for (const sp of PRIORITY_SPACES) {
     const quota = sp === 'c/gesellschaft_politik' ? 6 : sp === 'c/youtube' ? 12 : 8;
-    const maxPerPub = sp === 'c/youtube' ? 2 : 2;
     const rankedForSpace = editorialCandidates
-      .filter(i => i.space === sp)
-      .sort((a, b) => compareStartupCandidates(a, b, nowMs));
-    const matching = selectWithPublisherCap(rankedForSpace, quota, maxPerPub);
+      .filter(i => i.space === sp);
+    const matching = selectWithPublisherCap(rankedForSpace, quota);
     for (const m of matching) {
       if (!floorIds.has(m.id)) {
         floorIds.add(m.id);
@@ -191,8 +190,7 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
   if (existingSaxonyCount < 6) {
     const needed = 6 - existingSaxonyCount;
     const saxonyCandidates = editorialCandidates
-      .filter(i => !floorIds.has(i.id) && isSaxonyRegionalItem(i))
-      .sort((a, b) => compareStartupCandidates(a, b, nowMs));
+      .filter(i => !floorIds.has(i.id) && isSaxonyRegionalItem(i));
     let saxonyAdded = 0;
     for (const sx of saxonyCandidates) {
       if (saxonyAdded >= needed) break;
@@ -220,8 +218,7 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
   const existingCommunityCount = floorSelected.filter(isCommunityGem).length;
   if (existingCommunityCount < 12) {
     const communityPool = editorialCandidates
-      .filter(i => !floorIds.has(i.id) && isCommunityGem(i))
-      .sort((a, b) => compareStartupCandidates(a, b, nowMs));
+      .filter(i => !floorIds.has(i.id) && isCommunityGem(i));
     let communityAdded = existingCommunityCount;
     for (const gem of communityPool) {
       if (communityAdded >= 12) break;
@@ -236,8 +233,7 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
   // Enforce <= 2 items per publisher/creator per channel across overflow slots too
   const remainingRanked: FeedItem[] = [];
   for (const item of editorialCandidates
-    .filter(i => !floorIds.has(i.id))
-    .sort((a, b) => compareStartupCandidates(a, b, nowMs))) {
+    .filter(i => !floorIds.has(i.id))) {
     if (!canAddForSpacePub(item)) continue;
     recordSpacePub(item);
     remainingRanked.push(item);
@@ -245,8 +241,8 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
 
   const targetEditorialCount = Math.max(0, cap - galleryKeep.length);
   const editorialDiversified = enforceCuratedStreamDiversity([
-    ...interleaveByPublisherAndSpace(floorSelected),
-    ...interleaveByPublisherAndSpace(remainingRanked)
+    ...interleaveByPublisher(floorSelected),
+    ...interleaveByPublisher(remainingRanked)
   ]).slice(0, targetEditorialCount);
 
   const finalItems: FeedItem[] = [];
@@ -269,15 +265,13 @@ export function selectBalancedStartupItems(pool: FeedItem[], nowMs: number, cap 
   return finalItems.slice(0, cap);
 }
 
-export function selectCappedReservoirItems(pool: FeedItem[], cap = DEEP_RESERVOIR_CAP): FeedItem[] {
-  const nowMs = Date.now();
-  const cleanPool = pool.filter(i => !isDoomscrollOrOffTopicNoise(i));
+export function selectCappedReservoirItems(pool: FeedItem[], cap = DEEP_RESERVOIR_CAP, nowMs = Date.now()): FeedItem[] {
+  const cleanPool = rankEditorialCandidates(pool, nowMs);
 
   const galleryCap = Math.min(60, Math.max(0, Math.floor(cap * 0.12)));
-  const reservoirGallery = interleaveByPublisherAndSpace(
+  const reservoirGallery = interleaveByPublisher(
     cleanPool
       .filter(i => i.space === 'c/kunst_galerie')
-      .sort((a, b) => compareStartupCandidates(a, b, nowMs, true))
   ).slice(0, galleryCap);
 
   const editorialAll = cleanPool.filter(i => i.space !== 'c/kunst_galerie');
@@ -288,10 +282,9 @@ export function selectCappedReservoirItems(pool: FeedItem[], cap = DEEP_RESERVOI
   const floorSelected: FeedItem[] = [];
   const floorIds = new Set<string>();
   for (const sp of PRIORITY_SPACES) {
-    const spaceRanked = interleaveByPublisherAndSpace(
+    const spaceRanked = interleaveByPublisher(
       editorialAll
         .filter(i => i.space === sp)
-        .sort((a, b) => compareStartupCandidates(a, b, nowMs))
     ).slice(0, perSpaceFloor);
     for (const item of spaceRanked) {
       if (!floorIds.has(item.id)) {
@@ -301,19 +294,18 @@ export function selectCappedReservoirItems(pool: FeedItem[], cap = DEEP_RESERVOI
     }
   }
 
-  const floorEditorial = interleaveByPublisherAndSpace(floorSelected);
+  const floorEditorial = interleaveByPublisher(floorSelected);
   const remainingEditorial = editorialAll.filter(i => !floorIds.has(i.id));
-  const isProtected = (i: FeedItem) =>
-    i.space === 'c/youtube' || i.space === 'c/memes' || isSaxonyRegionalItem(i);
-  const protectedRemainder = interleaveByPublisherAndSpace(
-    remainingEditorial.filter(isProtected).sort((a, b) => compareStartupCandidates(a, b, nowMs))
+  // Keep the regional guarantee, then let each channel take one turn before
+  // any channel gets another. The per-channel floors above protect small feeds.
+  const regional = remainingEditorial.filter(isSaxonyRegionalItem).slice(0, 12);
+  const regionalIds = new Set(regional.map(item => item.id));
+  const overflow = roundRobinBy(
+    interleaveByPublisher(remainingEditorial.filter(item => !regionalIds.has(item.id))),
+    item => item.space || item.primaryTopic
   );
-  const otherRemainder = interleaveByPublisherAndSpace(
-    remainingEditorial.filter(i => !isProtected(i)).sort((a, b) => compareStartupCandidates(a, b, nowMs))
-  );
-
   return [
-    ...[...floorEditorial, ...protectedRemainder, ...otherRemainder].slice(0, maxEditorial),
+    ...[...floorEditorial, ...regional, ...overflow].slice(0, maxEditorial),
     ...reservoirGallery
   ].slice(0, cap);
 }
@@ -326,59 +318,33 @@ function normalizeUrlKey(url?: string): string {
   return (url || '').trim().toLowerCase().replace(/\/+$/, '');
 }
 
-function interleaveByPublisherAndSpace(items: FeedItem[]): FeedItem[] {
-  const byPub = new Map<string, FeedItem[]>();
+function roundRobinBy<T>(items: T[], keyOf: (item: T) => string): T[] {
+  const groups = new Map<string, T[]>();
   for (const item of items) {
-    const pub = getChannelPublisherDiversityKey(item);
-    const list = byPub.get(pub) || [];
-    list.push(item);
-    byPub.set(pub, list);
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
   }
-  const out: FeedItem[] = [];
-  let added = true;
-  while (added) {
-    added = false;
-    for (const queue of byPub.values()) {
-      if (queue.length > 0) {
-        out.push(queue.shift()!);
-        added = true;
-      }
+  const out: T[] = [];
+  for (let round = 0; groups.size > 0; round++) {
+    for (const [key, group] of groups) {
+      out.push(group[round]);
+      if (round + 1 === group.length) groups.delete(key);
     }
   }
   return out;
 }
 
-function interleaveIndicesByPublisher(indices: number[], items: FeedItem[]): number[] {
-  const byPub = new Map<string, number[]>();
-  for (const idx of indices) {
-    const pub = getChannelPublisherDiversityKey(items[idx]);
-    const list = byPub.get(pub) || [];
-    list.push(idx);
-    byPub.set(pub, list);
-  }
-  const out: number[] = [];
-  let added = true;
-  while (added) {
-    added = false;
-    for (const queue of byPub.values()) {
-      if (queue.length > 0) {
-        out.push(queue.shift()!);
-        added = true;
-      }
-    }
-  }
-  return out;
+function interleaveByPublisher(items: FeedItem[]): FeedItem[] {
+  return roundRobinBy(items, getChannelPublisherDiversityKey);
 }
 
 function selectScraplingHarvestIndices(items: FeedItem[], maxHarvests: number): number[] {
   const queuesBySpace = new Map<string, { flagship: number[]; regular: number[] }>();
 
-  const scoreNeed = (it: FeedItem, space: string): number => {
-    const needsImage = !hasAuthenticNonLogoImage(it);
-    const needsFulltext = (it.feedText || '').trim().length < 240 || (it.body || '').trim().length < 550;
-    return (needsImage ? (IMAGE_STARVED_SPACE_SET.has(space) ? 55 : 40) : 0) + (needsFulltext ? 25 : 0);
-  };
-
+  const needs: number[] = [];
+  const dates: number[] = [];
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
     if (isDoomscrollOrOffTopicNoise(it)) continue;
@@ -397,6 +363,8 @@ function selectScraplingHarvestIndices(items: FeedItem[], maxHarvests: number): 
         ? it.space
         : TOPIC_SPACE_MAP[it.primaryTopic]?.space || 'c/serendipity';
 
+    needs[i] = (needsImage ? (IMAGE_STARVED_SPACE_SET.has(space) ? 55 : 40) : 0) + (needsFulltext ? 25 : 0);
+    dates[i] = Date.parse(it.publishedAt) || 0;
     const bucket = queuesBySpace.get(space) || { flagship: [], regular: [] };
     if (isBrightWebFlagshipItem(it)) {
       bucket.flagship.push(i);
@@ -407,14 +375,11 @@ function selectScraplingHarvestIndices(items: FeedItem[], maxHarvests: number): 
   }
 
   const orderedSpaceQueues = new Map<string, number[]>();
-  for (const [space, bucket] of queuesBySpace.entries()) {
-    const sortWithinTier = (a: number, b: number) => {
-      const needDiff = scoreNeed(items[b], space) - scoreNeed(items[a], space);
-      if (needDiff !== 0) return needDiff;
-      return (Date.parse(items[b].publishedAt) || 0) - (Date.parse(items[a].publishedAt) || 0);
-    };
-    const flagshipOrdered = interleaveIndicesByPublisher([...bucket.flagship].sort(sortWithinTier), items);
-    const regularOrdered = interleaveIndicesByPublisher([...bucket.regular].sort(sortWithinTier), items);
+  const sortWithinTier = (a: number, b: number) => needs[b] - needs[a] || dates[b] - dates[a];
+  const publisherOf = (index: number) => getChannelPublisherDiversityKey(items[index]);
+  for (const [space, bucket] of queuesBySpace) {
+    const flagshipOrdered = roundRobinBy(bucket.flagship.sort(sortWithinTier), publisherOf);
+    const regularOrdered = roundRobinBy(bucket.regular.sort(sortWithinTier), publisherOf);
     orderedSpaceQueues.set(space, [...flagshipOrdered, ...regularOrdered]);
   }
 
@@ -537,7 +502,7 @@ async function runIngestionPipeline() {
     return tB - tA;
   });
 
-  const interleavedItems = interleaveByPublisherAndSpace(sortedByDate);
+  const interleavedItems = interleaveByPublisher(sortedByDate);
 
   console.log('\n--- Pipeline Summary ---');
   console.log(`RSS feeds succeeded: ${successFeedCount} / ${feedCapableSources.length}`);
@@ -681,11 +646,6 @@ async function runIngestionPipeline() {
             : TOPIC_SPACE_MAP[item.primaryTopic]?.space || 'c/serendipity'
       }))
       .filter(item => !isDoomscrollOrOffTopicNoise(item) && !isPaywalledOrUnreadableStub(item))
-      .filter(
-        item =>
-          !String(item.publishedAt).startsWith('2026-10-18') &&
-          item.id !== 'live-schwitzgebel-splintered-mind-1238336654'
-      )
       .filter(satisfiesDefaultCuratedStandard)
   );
 
@@ -713,6 +673,7 @@ async function runIngestionPipeline() {
   const mergedReservoirPool: FeedItem[] = [];
 
   for (const candidate of [...combinedCurated, ...previousReservoirItems]) {
+    if (reservoirIds.has(candidate.id)) continue;
     const clean = sanitizeCuratedFeedItem(candidate);
     if (isDoomscrollOrOffTopicNoise(clean) || isPaywalledOrUnreadableStub(clean)) continue;
     if (
@@ -723,7 +684,6 @@ async function runIngestionPipeline() {
     }
     if (!satisfiesDefaultCuratedStandard(clean)) continue;
     if (clean.space !== 'c/kunst_galerie' && !isWithin14DayRelevanceWindow(clean, nowMs)) continue;
-    if (reservoirIds.has(clean.id)) continue;
     const uKey = normalizeUrlKey(clean.canonicalUrl);
     if (uKey && reservoirUrls.has(uKey)) continue;
     const tKey = normalizeTitleKey(clean.title);
@@ -742,7 +702,7 @@ async function runIngestionPipeline() {
   }
 
   const clusteredReservoirPool = clusterRelatedStories(mergedReservoirPool);
-  const cappedReservoirItems = selectCappedReservoirItems(clusteredReservoirPool, DEEP_RESERVOIR_CAP);
+  const cappedReservoirItems = selectCappedReservoirItems(clusteredReservoirPool, DEEP_RESERVOIR_CAP, nowMs);
   const compactReservoirItems = cappedReservoirItems.map(item =>
     compactItemForSnapshot(item, { maxBodyChars: RESERVOIR_MAX_BODY_CHARS })
   );
@@ -831,7 +791,7 @@ function compactExistingPublicSnapshots(): void {
               (it.space === 'c/kunst_galerie' || isWithin14DayRelevanceWindow(it, refMs))
           )
       );
-      const selectedRes = selectCappedReservoirItems(freshPool, DEEP_RESERVOIR_CAP);
+      const selectedRes = selectCappedReservoirItems(freshPool, DEEP_RESERVOIR_CAP, refMs);
       const compactResItems = selectedRes.map(item =>
         compactItemForSnapshot(item, { maxBodyChars: RESERVOIR_MAX_BODY_CHARS })
       );

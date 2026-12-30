@@ -6,6 +6,7 @@ import {
   ScrollView,
   TouchableOpacity,
   ActivityIndicator,
+  AppState,
   NativeSyntheticEvent,
   NativeScrollEvent,
   Image,
@@ -33,6 +34,7 @@ import {
   enrichArticleOnDemandWithAi,
   hasSubstantiveEditorialSection,
   buildSocraticSalonPerspectives,
+  readerTextForItem,
   sanitizeCardTakeaways
 } from '../../core/enrichment/batchEnricher';
 import { ReadingTimeBadge } from '../../ui/components/ReadingTimeBadge';
@@ -46,7 +48,8 @@ import {
   isLowResolutionEditorialImage
 } from '../../core/utils/imageQuality';
 import { RaindropService } from '../../core/raindrop/raindropService';
-import { copyToClipboard } from '../../core/export/craftExport';
+import { copyToClipboard, downloadMarkdownFile } from '../../core/export/craftExport';
+import { buildHoloReadingCopy, readingCopyLabel } from '../../core/export/holoReader';
 import { MarkdownContent } from '../../ui/components/MarkdownContent';
 import { RabbitHoleService, RabbitHoleEntry } from '../../core/synthesis/rabbitHoleService';
 import { isFeatureEnabled } from '../../core/modules/featureRegistry';
@@ -88,6 +91,7 @@ export const ReaderScreen: React.FC = () => {
   const [scrollPercent, setScrollPercent] = useState<number>(0);
   const [contentHeight, setContentHeight] = useState<number>(0);
   const [isRaindropSaved, setIsRaindropSaved] = useState<boolean>(false);
+  const [holoDownload, setHoloDownload] = useState<{ id: string; ok: boolean } | null>(null);
   const [craftCopied, setCraftCopied] = useState<boolean>(false);
   const [layoutHeight, setLayoutHeight] = useState<number>(0);
   const [showExtraTools, setShowExtraTools] = useState<boolean>(false);
@@ -267,21 +271,33 @@ export const ReaderScreen: React.FC = () => {
     };
   }, [flushReadingProgress]);
 
-  // Sustained Reading Dwell Learning (>= 25s active read strengthens creator, domain & concept weights)
+  // Attribute only foreground time to the article that was actually open.
+  // Keep the original article across enrichment updates to the same ID.
   const activeDwellArticleRef = useRef(selectedArticle);
   activeDwellArticleRef.current = selectedArticle;
   const activeDwellId = selectedArticle?.id;
   useEffect(() => {
-    if (!activeDwellId) return;
-    const openedAtMs = Date.now();
-    return () => {
-      const articleAtClose = activeDwellArticleRef.current;
-      const elapsedSeconds = Math.round((Date.now() - openedAtMs) / 1000);
-      if (articleAtClose && elapsedSeconds >= 25) {
-        RecursiveLearningEngine.recordReadingDwell(articleAtClose, elapsedSeconds);
-      }
+    const article = activeDwellArticleRef.current;
+    if (!article || article.id !== activeDwellId) return;
+    let activeSince = AppState.currentState === 'active' ? Date.now() : null;
+    let elapsed = 0;
+    const pause = () => {
+      if (activeSince !== null) elapsed += Math.max(0, Date.now() - activeSince);
+      activeSince = null;
     };
-  }, [activeDwellId]);
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') activeSince ??= Date.now();
+      else {
+        pause();
+        void flushReadingProgress();
+      }
+    });
+    return () => {
+      subscription.remove();
+      pause();
+      RecursiveLearningEngine.recordReadingDwell(article, elapsed / 1000);
+    };
+  }, [activeDwellId, flushReadingProgress]);
 
   const handleClose = useCallback(() => {
     closeArticle();
@@ -320,9 +336,13 @@ export const ReaderScreen: React.FC = () => {
     };
   }, [selectedArticle, toggleSaveItem, handleClose]);
 
+  const activeArticle = aiEnrichedOverride && aiEnrichedOverride.id === selectedArticle?.id
+    ? aiEnrichedOverride : selectedArticle;
+  const fullArticleText = useMemo(() => activeArticle ? readerTextForItem(activeArticle) : '', [activeArticle]);
+
   const readerCardTakeaways = useMemo(() => {
-    if (!selectedArticle) return [];
-    const active = aiEnrichedOverride || selectedArticle;
+    if (!selectedArticle || !activeArticle) return [];
+    const active = activeArticle;
     const raw =
       Array.isArray(active.cardTakeaways) && active.cardTakeaways.length > 0
         ? active.cardTakeaways
@@ -339,9 +359,9 @@ export const ReaderScreen: React.FC = () => {
           !/\b(?:einwand|einwände|gegenargument\w*|blinder\s+fleck)\b/i.test(entry)
       )
       .slice(0, 3);
-  }, [aiEnrichedOverride, selectedArticle]);
+  }, [activeArticle, selectedArticle]);
 
-  if (!selectedArticle) {
+  if (!selectedArticle || !activeArticle) {
     return (
       <SafeAreaView style={[styles.safeArea, { backgroundColor: colors.background }]} edges={['top', 'left', 'right', 'bottom']}>
         <View style={styles.notFoundContainer}>
@@ -365,7 +385,6 @@ export const ReaderScreen: React.FC = () => {
     );
   }
 
-  const activeArticle = aiEnrichedOverride || selectedArticle;
   const isAiSynthesized = activeArticle.enrichmentTier === 'ai' || Boolean(activeArticle.aiAssisted);
   const currentInteraction = interactions[selectedArticle.id];
   const isSaved = currentInteraction?.saved ?? false;
@@ -373,9 +392,6 @@ export const ReaderScreen: React.FC = () => {
   const savedProgress = currentInteraction?.progressPercent ?? 0;
 
   const abstract = activeArticle.editorialAbstract ?? synthesizeEditorialAbstract(activeArticle);
-  const fullArticleText = (activeArticle.articleBody && activeArticle.articleBody.trim().length > 20)
-    ? activeArticle.articleBody.trim()
-    : (activeArticle.feedText || activeArticle.body || '').trim();
   const originalUrl = activeArticle.canonicalUrl || activeArticle.sourceReferences?.[0]?.originalUrl;
   const isExcerpt = activeArticle.evidenceTier === 'publisher_excerpt' || activeArticle.evidenceTier === 'metadata_only';
   const isThinEvidence = activeArticle.evidenceTier === 'metadata_only' || fullArticleText.length < 180;
@@ -1603,7 +1619,7 @@ export const ReaderScreen: React.FC = () => {
                     <View style={styles.ebene3BadgeRow}>
                       <View style={[styles.ebeneTag, { backgroundColor: colors.surfaceSecondary }]}>
                         <Text style={[styles.ebeneTagText, { color: colors.accent }]}>
-                          ORIGINALAUSZUG ({publisherDisplay.toUpperCase()})
+                          {activeArticle.evidenceTier === 'multiple_sources' ? 'MEHRERE QUELLEN' : publisherDisplay.toUpperCase()}
                         </Text>
                       </View>
                       <View style={[styles.synthesisTypeBadge, { backgroundColor: isExcerpt ? colors.accentSubtle : colors.surfaceSecondary, borderColor: colors.borderSubtle }]}>
@@ -1614,9 +1630,7 @@ export const ReaderScreen: React.FC = () => {
                           style={{ marginRight: 4 }}
                         />
                         <Text style={[styles.synthesisTypeBadgeText, { color: isExcerpt ? colors.accent : colors.textPrimary, fontWeight: '700' }]}>
-                          {selectedArticle.evidenceTier === 'permitted_full_text'
-                            ? 'Verifizierter Volltext'
-                            : 'Wortgetreuer Herausgeber-Auszug'}
+                          {readingCopyLabel(activeArticle, fullArticleText)}
                         </Text>
                       </View>
                     </View>
@@ -1656,6 +1670,34 @@ export const ReaderScreen: React.FC = () => {
                     Vollständigen Originalartikel bei {publisherDisplay} lesen ↗
                   </Text>
                 </TouchableOpacity>
+              )}
+
+              {Platform.OS === 'web' && !isThinEvidence && !isReaderArt && !isReaderMeme &&
+                activeArticle.format !== 'youtube_gem' && (
+                <View style={styles.holoExport}>
+                  <TouchableOpacity
+                    accessibilityRole="button"
+                    accessibilityLabel="Lesefassung für HOLO als Markdown laden"
+                    onPress={() => {
+                      const file = buildHoloReadingCopy(activeArticle, fullArticleText);
+                      const ok = downloadMarkdownFile(file.filename, file.content);
+                      setHoloDownload({ id: activeArticle.id, ok });
+                    }}
+                    style={[styles.holoButton, { borderColor: colors.borderSubtle }]}
+                  >
+                    <Ionicons name="book-outline" size={17} color={colors.accent} />
+                    <Text style={[styles.holoButtonText, { color: colors.textPrimary }]}>
+                      Für HOLO laden · Markdown
+                    </Text>
+                  </TouchableOpacity>
+                  <Text accessibilityLiveRegion="polite" style={[styles.holoHint, { color: colors.textMuted }]}>
+                    {holoDownload?.id !== activeArticle.id
+                      ? 'Diese Lesefassung mit Quellenangabe, ohne private Notizen.'
+                      : holoDownload.ok
+                        ? 'In HOLO unter Bibliothek → Datei öffnen die .md-Datei wählen und „Buch öffnen“ antippen.'
+                        : 'Der Download ist fehlgeschlagen. Prüfe die Download-Einstellungen im Browser.'}
+                  </Text>
+                </View>
               )}
 
               {/* VERIFIZIERTE STIMMEN AUS DER DISKUSSION (`communityHighlights`) */}
@@ -2641,6 +2683,30 @@ const styles = StyleSheet.create({
   reviewBadgeText: {
     fontSize: typography.sizes.micro,
     fontWeight: '700'
+  },
+  holoExport: {
+    marginBottom: spacing.lg,
+    alignItems: 'center',
+    gap: spacing.sm
+  },
+  holoButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 44,
+    paddingHorizontal: spacing.lg,
+    gap: spacing.sm,
+    borderWidth: 1,
+    borderRadius: radius.md
+  },
+  holoButtonText: {
+    fontSize: typography.sizes.bodySmall,
+    fontWeight: '600'
+  },
+  holoHint: {
+    textAlign: 'center',
+    fontSize: typography.sizes.micro,
+    lineHeight: 18
   },
   sourceListHeader: {
     fontSize: typography.sizes.caption,

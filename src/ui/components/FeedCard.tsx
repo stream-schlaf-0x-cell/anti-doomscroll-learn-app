@@ -108,6 +108,7 @@ export interface FeedCardProps {
   isDark?: boolean;
   palette?: ThemePalette;
   enableSoundGrounding?: boolean;
+  enableWhyThis?: boolean;
   isHero?: boolean;
   isEagerImage?: boolean;
   isFocused?: boolean;
@@ -211,6 +212,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
   isDark = false,
   palette = 'tidalglass',
   enableSoundGrounding = true,
+  enableWhyThis = false,
   isHero = false,
   isEagerImage = false,
   isFocused = false,
@@ -241,6 +243,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
     toggleSaveItem,
     openArticle,
     voteItem,
+    openWhyModal,
     dismissItem,
     scheduleCloudSyncPush
   } = useAppActions();
@@ -770,6 +773,7 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
 
   return (
     <View
+      testID={`feed-card-${item.id}`}
       style={[
         styles.card,
         {
@@ -819,28 +823,27 @@ const FeedCardInner: React.FC<FeedCardProps> = ({
         </View>
 
         {compactBadge && (
-          <View style={styles.topRightActions}>
-            <View
-              style={[
-                styles.provenancePill,
-                {
-                  backgroundColor: compactBadge.bg,
-                  borderColor: colors.borderSubtle
-                }
-              ]}
-            >
-              <Ionicons name={compactBadge.icon} size={11} color={compactBadge.color} style={{ marginRight: 4 }} />
-              <Text
-                style={[
-                  styles.provenancePillText,
-                  { color: compactBadge.color }
-                ]}
-                numberOfLines={1}
-              >
-                {compactBadge.label}
-              </Text>
-            </View>
+          <View style={[styles.provenancePill, { backgroundColor: compactBadge.bg, borderColor: colors.borderSubtle }]}>
+            <Ionicons name={compactBadge.icon} size={11} color={compactBadge.color} style={{ marginRight: 4 }} />
+            <Text style={[styles.provenancePillText, { color: compactBadge.color }]} numberOfLines={1}>
+              {compactBadge.label}
+            </Text>
           </View>
+        )}
+        {enableWhyThis && item.scoreBreakdown && (
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel="Warum sehe ich das?"
+            hitSlop={8}
+            onPress={() => openWhyModal(item)}
+            style={styles.whyButton}
+          >
+            <Ionicons
+              name={item.scoreBreakdown.discoveryReason ? 'compass-outline' : 'information-circle-outline'}
+              color={item.scoreBreakdown.discoveryReason ? colors.accent : colors.textMuted}
+              size={19}
+            />
+          </TouchableOpacity>
         )}
       </View>
 
@@ -2046,10 +2049,11 @@ const styles = StyleSheet.create({
     fontSize: 11,
     flexShrink: 0
   },
-  topRightActions: {
-    flexDirection: 'row',
+  whyButton: {
+    width: 26,
+    height: 28,
     alignItems: 'center',
-    gap: 6
+    justifyContent: 'center'
   },
   provenancePill: {
     flexDirection: 'row',
